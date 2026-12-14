@@ -429,6 +429,8 @@ func TestHomeFeedRouteAcceptsBothEntryPointsButRejectsDetails(t *testing.T) {
 		want bool
 	}{
 		{HomeURL, true},
+		{ExploreURL, true},
+		{"http://www.xiaohongshu.com/explore", false},
 		{ExploreURL + "?channel=home", true},
 		{ExploreURL + "/note-id", false},
 		{"https://www.xiaohongshu.com/search_result?keyword=same", false},
@@ -436,7 +438,7 @@ func TestHomeFeedRouteAcceptsBothEntryPointsButRejectsDetails(t *testing.T) {
 	} {
 		client := &currentPageURLCDPClient{response: []byte(fmt.Sprintf(`{"targetInfo":{"targetId":"target-1","url":%q}}`, tc.url))}
 		session := newCurrentPageURLSession(t, client)
-		got, err := onHomeFeedPage(session.page)
+		got, err := onURL(session.page, HomeURL)
 		if err != nil || got != tc.want || client.runtimeCall != 0 {
 			t.Fatalf("home route %q: got=%t err=%v", tc.url, got, err)
 		}

@@ -98,6 +98,9 @@ func pageTargetInfo(ctx context.Context, page *hrod.Page) (*proto.TargetTargetIn
 
 // onURL 判断当前页是否已经是目标 URL（同 host、path 一致，忽略 query）。
 func onURL(page *hrod.Page, target string) (bool, error) {
+	if target == HomeURL {
+		return onHomeFeedPage(page)
+	}
 	info, err := pageTargetInfo(page.Rod.GetContext(), page)
 	if err != nil {
 		return false, err
