@@ -136,6 +136,26 @@ func maskProxyCredentials(proxyURL string) string {
 	return proxyURL[:start] + masked + proxyURL[end:]
 }
 
+func profileOptions(dir string, persistent bool) []headless_browser.Option {
+	var opts []headless_browser.Option
+	if dir != "" {
+		opts = append(opts, headless_browser.WithUserDataDir(dir))
+		if persistent {
+			return opts
+		}
+	}
+	cookiePath := cookies.GetCookiesFilePath()
+	cookieLoader := cookies.NewLoadCookie(cookiePath)
+
+	if data, err := cookieLoader.LoadCookies(); err == nil {
+		opts = append(opts, headless_browser.WithCookies(string(data)))
+		logrus.Debugf("loaded cookies from file successfully")
+	} else {
+		logrus.Warnf("failed to load cookies: %v", err)
+	}
+	return opts
+}
+
 func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Browser, error) {
 	cfg := &browserConfig{}
 	for _, opt := range options {
@@ -154,9 +174,7 @@ func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Br
 	if cfg.userAgent != "" {
 		opts = append(opts, headless_browser.WithUserAgent(cfg.userAgent))
 	}
-	if cfg.profileDir != "" {
-		opts = append(opts, headless_browser.WithUserDataDir(cfg.profileDir))
-	}
+	opts = append(opts, profileOptions(cfg.profileDir, configs.BrowserProfilePersistent())...)
 	if cfg.cloakBrowser {
 		opts = append(opts, headless_browser.WithStealth(false))
 		logrus.Info("using CloakBrowser without go-rod stealth injection")
@@ -194,17 +212,6 @@ func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Br
 	if proxy := os.Getenv("XHS_PROXY"); proxy != "" {
 		opts = append(opts, headless_browser.WithProxy(proxy))
 		logrus.Infof("Using proxy: %s", maskProxyCredentials(proxy))
-	}
-
-	// 加载 cookies
-	cookiePath := cookies.GetCookiesFilePath()
-	cookieLoader := cookies.NewLoadCookie(cookiePath)
-
-	if data, err := cookieLoader.LoadCookies(); err == nil {
-		opts = append(opts, headless_browser.WithCookies(string(data)))
-		logrus.Debugf("loaded cookies from file successfully")
-	} else {
-		logrus.Warnf("failed to load cookies: %v", err)
 	}
 
 	logrus.WithFields(logrus.Fields{
