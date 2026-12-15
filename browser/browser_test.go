@@ -21,29 +21,19 @@ import (
 	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
-func TestProfileOptionsCookieRestore(t *testing.T) {
+func TestCookieOptionsRestore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cookies.json")
 	const saved = `[{"name":"test","value":"old"}]`
 	if err := os.WriteFile(path, []byte(saved), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("COOKIES_PATH", path)
-	for _, tc := range []struct {
-		dir        string
-		persistent bool
-		want       string
-	}{
-		{"stable", true, ""},
-		{"fallback", false, saved},
-		{"", false, saved},
-	} {
-		var cfg headless_browser.Config
-		for _, opt := range profileOptions(tc.dir, tc.persistent) {
-			opt(&cfg)
-		}
-		if cfg.UserDataDir != tc.dir || cfg.Cookies != tc.want {
-			t.Errorf("unexpected profile or cookie restore for %q", tc.dir)
-		}
+	var cfg headless_browser.Config
+	for _, opt := range cookieOptions() {
+		opt(&cfg)
+	}
+	if cfg.Cookies != saved || cfg.UserDataDir != "" {
+		t.Fatal("expected saved cookies without a persistent user data directory")
 	}
 }
 

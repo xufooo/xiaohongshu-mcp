@@ -64,7 +64,6 @@ var errBrowseSessionServiceClosing = errors.New("browse session service is closi
 func NewXiaohongshuService() (*XiaohongshuService, error) {
 	actionState, err := xiaohongshu.DefaultActionStateStore(
 		configs.Username,
-		configs.GetProfileDir(),
 		cookies.GetCookiesFilePath(),
 	)
 	if err != nil {
@@ -640,14 +639,6 @@ func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if profileDir := configs.GetProfileDir(); profileDir != "" {
-		if err := os.RemoveAll(profileDir); err != nil {
-			return fmt.Errorf("删除浏览器 profile 失败: %w", err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
 	cookiePath := cookies.GetCookiesFilePath()
 	cookieLoader := cookies.NewLoadCookie(cookiePath)
@@ -670,25 +661,13 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatus
 		return &LoginStatusResponse{IsLoggedIn: false}, nil
 	}
 
-	page, newPage, err := s.acquirePageForSource(ctx, "check_login_status")
+	page, err := s.acquirePageFor(ctx, "check_login_status")
 	if err != nil {
 		return nil, err
 	}
 	defer s.browserManager.Release(page)
 
 	loginAction := xiaohongshu.NewLogin(page.Context(ctx))
-
-	err = runReadyWithColdStartRecovery(ctx, newPage, false, func(readyCtx context.Context) error {
-		return xiaohongshu.EnsureReadyOn(page.Context(readyCtx), xiaohongshu.ExploreURL, xiaohongshu.XHSReadyHomeSearch, 0)
-	}, func(waitCtx context.Context) error {
-		return xiaohongshu.WaitForXHSReady(page.Context(waitCtx), xiaohongshu.XHSReadyOptions{
-			Kind:    xiaohongshu.XHSReadyHomeSearch,
-			Timeout: 0,
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
 	isLoggedIn, err := loginAction.CheckLoginStatus(ctx)
 	if err != nil {
 		return nil, err
@@ -1498,14 +1477,7 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 
 	// 热页面已经就绪在发现页时跳过重复导航（Pi 上一次整页加载是分钟级成本）。
 	// 0 = 自适应预算（按本机观测收敛），不再写死 120s：Pi 3B 与 x86 的合理值差一个数量级。
-	err = runReadyWithColdStartRecovery(ctx, newPage, forceRecreate, func(readyCtx context.Context) error {
-		return xiaohongshu.EnsureReadyOn(page.Context(readyCtx), xiaohongshu.ExploreURL, xiaohongshu.XHSReadyHomeSearch, 0)
-	}, func(waitCtx context.Context) error {
-		return xiaohongshu.WaitForXHSReady(page.Context(waitCtx), xiaohongshu.XHSReadyOptions{
-			Kind:    xiaohongshu.XHSReadyHomeSearch,
-			Timeout: 0,
-		})
-	})
+	err = xiaohongshu.EnsureReadyOn(page.Context(ctx), xiaohongshu.ExploreURL, xiaohongshu.XHSReadyHomeSearch, 0)
 	if err != nil {
 		if releaseErr := s.browserManager.ReleaseContext(ctx, page); releaseErr != nil {
 			return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)
@@ -1590,15 +1562,6 @@ func (s *XiaohongshuService) registerReadyBrowseSession(ctx context.Context, pag
 		},
 	}
 	return result, nil
-}
-
-func runReadyWithColdStartRecovery(ctx context.Context, newPage, forceRecreate bool, ready, waitReady func(context.Context) error) error {
-	err := ready(ctx)
-	if err == nil || forceRecreate || !newPage || ctx.Err() != nil ||
-		!strings.Contains(err.Error(), "页面停止推进") || !errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return waitReady(ctx)
 }
 
 func (s *XiaohongshuService) tryReuseSession(ctx context.Context) (*xiaohongshu.CreateBrowseSessionResult, error) {
@@ -1736,7 +1699,7 @@ func (s *XiaohongshuService) browserRuntimeStats() *xiaohongshu.BrowserRuntimeSt
 		WarmPageCached:     stats.WarmPageCached,
 		NavigationSkipped:  xiaohongshu.NavigationSkippedCount(),
 		BlockedURLPatterns: len(configs.BrowserBlockedURLPatterns()),
-		ProfilePersistent:  configs.BrowserProfilePersistent(),
+		ProfilePersistent:  false,
 		IdleTimeoutSecs:    stats.IdleTimeoutSecs,
 		Waits:              xiaohongshu.WaitStatsSnapshot(),
 	}
@@ -2115,7 +2078,6 @@ func newBrowser(ctx context.Context) (*hrod.Browser, error) {
 		configs.IsHeadless(),
 		browser.WithBinPath(configs.GetBinPath()),
 		browser.WithUserAgent(configs.GetBrowserUserAgent()),
-		browser.WithProfileDir(configs.GetProfileDir()),
 		browser.WithCloakBrowser(configs.UseCloakBrowser()),
 		browser.WithCloakLauncherProfile(configs.CloakLauncherProfile()),
 		browser.WithExtraArgs(configs.GetBrowserExtraArgs()),

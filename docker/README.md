@@ -6,8 +6,8 @@
 
 - 启动后，会产生一个 `images/` 目录，用于存储发布的图片。它会挂载到 Docker 容器里面。
   如果要使用本地图片发布的话，请确保图片拷贝到 `./images/` 目录下，并且让 MCP 在发布的时候，指定文件夹为：`/app/images`，否则一定失败。
-- Docker 镜像内置 CloakBrowser Chromium，并在构建阶段预下载浏览器。请挂载 `./data:/app/data`，用于持久化 cookies 和浏览器 profile。树莓派默认使用 headless 模式，不需要 Xvfb。
-- 服务在进程内串行复用一个 Chromium 实例，每次操作只创建并关闭页面；profile 的磁盘缓存限制为 16MB，避免频繁启动浏览器和过度写入 SD 卡。默认空闲 5 分钟会关闭 Chromium 释放内存，可通过 `XHS_BROWSER_IDLE_TIMEOUT` 调整。
+- Docker 镜像内置 CloakBrowser Chromium，并在构建阶段预下载浏览器。请挂载 `./data:/app/data`，用于持久化 cookies。浏览器使用默认临时目录，profile 不跨进程持久化。树莓派默认使用 headless 模式，不需要 Xvfb。
+- 服务在进程内串行复用一个 Chromium 实例，每次操作只创建并关闭页面。默认空闲 5 分钟会关闭 Chromium 释放内存，可通过 `XHS_BROWSER_IDLE_TIMEOUT` 调整。
 
 ## 1. 获取 Docker 镜像
 
@@ -116,7 +116,6 @@ environment:
   - XDG_CACHE_HOME=/app/data/cache
   - XDG_CONFIG_HOME=/app/data/config
   - XHS_BROWSER_MODE=cloak
-  - XHS_BROWSER_PROFILE_DIR=/app/data/browser-profile
   - XHS_BROWSER_IDLE_TIMEOUT=5m
   - XHS_PROXY=http://user:pass@proxy:port
 ```

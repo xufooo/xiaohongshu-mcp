@@ -16,9 +16,7 @@ const (
 	// 都用它做**唯一**登录判据：有=已登录，没有=未登录。
 	// 本机实测两态：已登录=true，未登录=false。
 	loginReadySelector = ".main-container .user .link-wrapper .channel"
-	// loginQRCodeSelector / loginMaskSelector 只用于识别"登录面已出现"（站点正在要求登录）。
-	loginQRCodeSelector = ".login-container .qrcode-img"
-	loginMaskSelector   = ".login-container"
+	loginQRCodeSelector = `:is(img.qrcode-img, img.login-qrcode):not(` + SelectorFeedCard + ` *)`
 	// defaultLoginWaitTimeout 是等扫码的上限；只在没扫码成功时才走到。
 	defaultLoginWaitTimeout = 4 * time.Minute
 	// defaultQRCodeWaitTimeout 是"二维码元素出现"的失败兜底：出现即返回，放宽只为不误杀慢机器。
@@ -83,65 +81,58 @@ func (a *LoginAction) CurrentUser(ctx context.Context) (*CurrentUser, error) {
 }
 
 func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
-	exists, _, err := a.page.Context(ctx).Has(loginReadySelector)
-	if err != nil {
-		return false, err
-	}
-	return exists, nil
-}
-
-// waitForLoginSurface 轮询到"已登录"或"登录面（登录遮罩/二维码）出现"任一成立即返回。
-// 登录面出现 = 站点明确在要求登录，再等只会把失败拖到超时，所以立即返回 false。
-func waitForLoginSurface(ctx context.Context, page *hrod.Page) (bool, error) {
-	deadline := time.Now().Add(loginSurfaceWaitTimeout)
-	for {
-		exists, _, err := page.Has(loginReadySelector)
-		if err != nil {
-			return false, err
-		}
-		if exists {
-			return true, nil
-		}
-		if surface, serr := hasLoginSurface(page); serr == nil && surface {
-			return false, nil
-		}
-		if !time.Now().Before(deadline) {
-			return false, nil
-		}
-		if err := page.Sleep(200 * time.Millisecond); err != nil {
-			return false, err
-		}
-	}
-}
-
-func hasLoginSurface(page *hrod.Page) (bool, error) {
-	for _, selector := range []string{loginMaskSelector, loginQRCodeSelector} {
-		exists, _, err := page.Has(selector)
-		if err != nil {
-			return false, err
-		}
-		if exists {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (a *LoginAction) Login(ctx context.Context) error {
 	pp := a.page.Context(ctx)
 	onExplore, err := onExplorePage(pp)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if !onExplore {
 		if err := pp.Navigate(ExploreURL); err != nil {
-			return errors.Wrap(err, "navigate to explore")
+			return false, errors.Wrap(err, "navigate to explore")
 		}
 	}
-	loggedIn, err := waitForLoginSurface(ctx, pp)
+	return waitForLoginSurface(ctx, pp)
+}
+
+func waitForLoginSurface(ctx context.Context, page *hrod.Page) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, loginSurfaceWaitTimeout)
+	defer cancel()
+	probe := `(user, card) => {` + xhsVisibleJS + `
+		const shown = selector => Array.from(document.querySelectorAll(selector)).some(el => !el.closest(card) && visibleWithSize(el));
+		if (shown('iframe[src*="captcha"], .captcha, .captcha-container')) return "安全验证";
+		for (const el of document.querySelectorAll('[role="alert"], [role="dialog"], h1, h2, body > div, .verify-container, .error-message')) {
+			if (el.closest(card) || el.querySelector(card) || !visibleWithSize(el)) continue;
+			const risk = el.innerText.match(/安全验证|人机验证|滑块验证|操作频繁|访问太频繁|账号异常/);
+			if (risk) return risk[0];
+		}
+		if (shown('.login-container, .login-qrcode, .login-mask, ` + loginQRCodeSelector + `')) return "guest";
+		return shown(user) ? "user" : "";
+	}`
+	for {
+		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard)
+		if err != nil {
+			return false, err
+		}
+		switch state := res.Value.Str(); state {
+		case "user":
+			return true, nil
+		case "guest":
+			return false, nil
+		case "":
+			if err := page.Context(ctx).Sleep(200 * time.Millisecond); err != nil {
+				return false, err
+			}
+		default:
+			return false, errors.New("页面出现风险信号: " + state)
+		}
+	}
+}
+
+func (a *LoginAction) Login(ctx context.Context) error {
+	loggedIn, err := a.CheckLoginStatus(ctx)
 	if err != nil {
 		return err
 	}
@@ -168,19 +159,7 @@ func (a *LoginAction) Login(ctx context.Context) error {
 
 func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error) {
 	pp := a.page.Context(ctx)
-	onExplore, err := onExplorePage(pp)
-	if err != nil {
-		return "", false, err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
-	if !onExplore {
-		if err := pp.Navigate(ExploreURL); err != nil {
-			return "", false, errors.Wrap(err, "navigate to explore")
-		}
-	}
-	loggedIn, err := waitForLoginSurface(ctx, pp)
+	loggedIn, err := a.CheckLoginStatus(ctx)
 	if err != nil {
 		return "", false, err
 	}
@@ -242,7 +221,7 @@ func probeCurrentQrcode(ctx context.Context, page *hrod.Page) (qrcodeProbe, erro
 	return probe, nil
 }
 
-const currentQrcodeProbeScript = `() => { const qr=document.querySelector(".login-container .qrcode-img"), text=document.body?document.body.innerText:"", expired=/二维码\s*(?:已)?(?:过期|失效)|刷新二维码|点击刷新(?:二维码)?/.test(text); if(!qr)return JSON.stringify({present:false,visible:false,expired}); const style=window.getComputedStyle(qr),rect=qr.getBoundingClientRect(),visible=qr.isConnected&&style.display!=="none"&&style.visibility!=="hidden"&&style.visibility!=="collapse"&&Number(style.opacity||"1")>0&&rect.width>0&&rect.height>0&&qr.getClientRects().length>0; return JSON.stringify({present:true,visible,expired,src:qr.getAttribute("src")||""}); }`
+const currentQrcodeProbeScript = `() => { const qr=document.querySelector("` + loginQRCodeSelector + `"), text=document.body?document.body.innerText:"", expired=/二维码\s*(?:已)?(?:过期|失效)|刷新二维码|点击刷新(?:二维码)?/.test(text); if(!qr)return JSON.stringify({present:false,visible:false,expired}); const style=window.getComputedStyle(qr),rect=qr.getBoundingClientRect(),visible=qr.isConnected&&style.display!=="none"&&style.visibility!=="hidden"&&style.visibility!=="collapse"&&Number(style.opacity||"1")>0&&rect.width>0&&rect.height>0&&qr.getClientRects().length>0; return JSON.stringify({present:true,visible,expired,src:qr.getAttribute("src")||""}); }`
 
 var errQrcodeExpired = errors.New("login qrcode expired")
 

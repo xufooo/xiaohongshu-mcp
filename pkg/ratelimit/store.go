@@ -173,7 +173,6 @@ func stableAccountKey(account AccountKey) string {
 	}
 
 	parts := []string{
-		"profile:" + strings.TrimSpace(account.ProfileDir),
 		"cookies:" + strings.TrimSpace(account.CookiesPath),
 	}
 	if account.CookiesPath != "" {

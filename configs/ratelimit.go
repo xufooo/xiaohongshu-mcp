@@ -10,7 +10,6 @@ func DefaultRateLimitConfig() ratelimit.Config {
 	cfg := ratelimit.DefaultConfig()
 	cfg.Account = ratelimit.AccountKey{
 		AccountID:   Username,
-		ProfileDir:  GetProfileDir(),
 		CookiesPath: cookies.GetCookiesFilePath(),
 	}
 	return cfg

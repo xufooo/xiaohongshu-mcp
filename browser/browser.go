@@ -16,7 +16,6 @@ import (
 
 type browserConfig struct {
 	binPath              string
-	profileDir           string
 	cloakBrowser         bool
 	cloakLauncherProfile bool
 	extraArgs            []string
@@ -30,13 +29,6 @@ type Option func(*browserConfig)
 func WithBinPath(binPath string) Option {
 	return func(c *browserConfig) {
 		c.binPath = binPath
-	}
-}
-
-// WithProfileDir 设置浏览器持久 profile 目录。
-func WithProfileDir(profileDir string) Option {
-	return func(c *browserConfig) {
-		c.profileDir = profileDir
 	}
 }
 
@@ -136,24 +128,16 @@ func maskProxyCredentials(proxyURL string) string {
 	return proxyURL[:start] + masked + proxyURL[end:]
 }
 
-func profileOptions(dir string, persistent bool) []headless_browser.Option {
-	var opts []headless_browser.Option
-	if dir != "" {
-		opts = append(opts, headless_browser.WithUserDataDir(dir))
-		if persistent {
-			return opts
-		}
-	}
+func cookieOptions() []headless_browser.Option {
 	cookiePath := cookies.GetCookiesFilePath()
 	cookieLoader := cookies.NewLoadCookie(cookiePath)
-
-	if data, err := cookieLoader.LoadCookies(); err == nil {
-		opts = append(opts, headless_browser.WithCookies(string(data)))
-		logrus.Debugf("loaded cookies from file successfully")
-	} else {
+	data, err := cookieLoader.LoadCookies()
+	if err != nil {
 		logrus.Warnf("failed to load cookies: %v", err)
+		return nil
 	}
-	return opts
+	logrus.Debugf("loaded cookies from file successfully")
+	return []headless_browser.Option{headless_browser.WithCookies(string(data))}
 }
 
 func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Browser, error) {
@@ -174,7 +158,7 @@ func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Br
 	if cfg.userAgent != "" {
 		opts = append(opts, headless_browser.WithUserAgent(cfg.userAgent))
 	}
-	opts = append(opts, profileOptions(cfg.profileDir, configs.BrowserProfilePersistent())...)
+	opts = append(opts, cookieOptions()...)
 	if cfg.cloakBrowser {
 		opts = append(opts, headless_browser.WithStealth(false))
 		logrus.Info("using CloakBrowser without go-rod stealth injection")
@@ -215,9 +199,8 @@ func NewBrowser(ctx context.Context, headless bool, options ...Option) (*hrod.Br
 	}
 
 	logrus.WithFields(logrus.Fields{
-		"headless":    headless,
-		"bin":         cfg.binPath,
-		"profile_dir": cfg.profileDir,
+		"headless": headless,
+		"bin":      cfg.binPath,
 	}).Info("starting browser")
 	hb, err := headless_browser.New(ctx, opts...)
 	if err != nil {

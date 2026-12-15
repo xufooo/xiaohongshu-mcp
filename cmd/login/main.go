@@ -24,9 +24,6 @@ func main() {
 		binPath = os.Getenv("ROD_BROWSER_BIN")
 	}
 	configs.SetBinPath(binPath)
-	profileDir, persistent := configs.ResolveBrowserProfileDir()
-	configs.SetProfileDir(profileDir)
-	configs.SetBrowserProfilePersistent(persistent)
 	configs.SetBrowserMode(os.Getenv("XHS_BROWSER_MODE"))
 	configs.SetBrowserUserAgent(os.Getenv("XHS_BROWSER_USER_AGENT"))
 	configs.SetBrowserExtraArgs(configs.BrowserExtraArgsFromEnv())
@@ -44,7 +41,6 @@ func main() {
 		false,
 		browser.WithBinPath(binPath),
 		browser.WithUserAgent(configs.GetBrowserUserAgent()),
-		browser.WithProfileDir(configs.GetProfileDir()),
 		browser.WithCloakBrowser(configs.UseCloakBrowser()),
 		browser.WithCloakLauncherProfile(configs.CloakLauncherProfile()),
 		browser.WithExtraArgs(configs.GetBrowserExtraArgs()),

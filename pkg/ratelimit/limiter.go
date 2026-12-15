@@ -43,7 +43,6 @@ type ActionLimitConfig struct {
 
 type AccountKey struct {
 	AccountID   string
-	ProfileDir  string
 	CookiesPath string
 }
 
