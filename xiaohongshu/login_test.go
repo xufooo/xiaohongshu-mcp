@@ -15,7 +15,7 @@ func TestLoginSurfaceAfterProbeDeadline(t *testing.T) {
 	page := newCurrentPageURLSession(t, client).page
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	state, err := waitForLoginSurface(ctx, page, true)
+	state, err := waitForLoginSurface(ctx, page, loginFetchQR)
 	if err != nil || state.Src != "#ready" || !state.Guest || client.runtimeCall != 2 {
 		t.Fatalf("state=%+v calls=%d err=%v", state, client.runtimeCall, err)
 	}
@@ -57,7 +57,13 @@ func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 	if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '<div class="login-container"><img class="qrcode-img" style="display:none" src="#hidden"><img class="qrcode-img" width="80" height="80" src="#current"></div><div class="main-container"><div class="user"><div class="link-wrapper"><span class="channel">我</span></div></div></div>' }`); err != nil {
 		t.Fatal(err)
 	}
-	state, err := waitForLoginSurface(ctx, page, true)
+	for _, mode := range []loginProbeMode{loginStatusOnly, loginAwaitScan} {
+		state, err := waitForLoginSurface(ctx, page, mode)
+		if err != nil || state.User || !state.Guest || state.Src != "" || state.Expired {
+			t.Fatalf("mode=%v state=%+v err=%v", mode, state, err)
+		}
+	}
+	state, err := waitForLoginSurface(ctx, page, loginFetchQR)
 	if err != nil || state.User || !state.Guest || state.Expired || state.Src != "#current" {
 		t.Fatalf("visible QR behind login wall: %+v, err=%v", state, err)
 	}
@@ -77,7 +83,7 @@ func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		state, err := waitForLoginSurface(ctx, page, false)
+		state, err := waitForLoginSurface(ctx, page, loginStatusOnly)
 		got := state.User
 		cancel()
 		if got != tc.want || (err != nil) != tc.risk || errors.Is(err, context.DeadlineExceeded) || tc.risk && err.Error() != "页面出现风险信号: 安全验证" {

@@ -940,7 +940,12 @@ func (s *XiaohongshuService) waitLoginQrcode(ctx context.Context, session *login
 
 	loggedIn, err := xiaohongshu.NewLogin(session.page).WaitForLogin(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
+		switch ctx.Err() {
+		case context.DeadlineExceeded:
+			logrus.Warn("等待扫码登录超时，未进入 cookies 保存阶段")
+		case context.Canceled:
+			logrus.Info("扫码登录已取消")
+		default:
 			logrus.Warnf("等待扫码登录失败，待扫码会话已结束: %v", err)
 		}
 		return

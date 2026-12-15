@@ -85,7 +85,7 @@ func (a *LoginAction) CheckLoginStatusOnPage(ctx context.Context, newPage bool) 
 	if err := a.prepareLoginPage(ctx, newPage); err != nil {
 		return false, err
 	}
-	state, err := waitForLoginSurface(ctx, a.page, false)
+	state, err := waitForLoginSurface(ctx, a.page, loginStatusOnly)
 	return state.User, err
 }
 
@@ -115,10 +115,19 @@ type loginSurface struct {
 	Src                 string
 }
 
-func waitForLoginSurface(ctx context.Context, page *hrod.Page, needQR bool) (loginSurface, error) {
+type loginProbeMode int
+
+const (
+	loginStatusOnly loginProbeMode = iota
+	loginFetchQR
+	loginCurrentQR
+	loginAwaitScan
+)
+
+func waitForLoginSurface(ctx context.Context, page *hrod.Page, mode loginProbeMode) (loginSurface, error) {
 	ctx, cancel := context.WithTimeout(ctx, loginSurfaceWaitTimeout)
 	defer cancel()
-	probe := `(user, card) => {` + xhsVisibleJS + `
+	probe := `(user, card, readImage, statusOnly) => {` + xhsVisibleJS + `
 		const shown = selector => Array.from(document.querySelectorAll(selector)).find(el => !el.closest(card) && visibleWithSize(el));
 		if (shown('iframe[src*="captcha"], .captcha, .captcha-container')) return {risk:"安全验证"};
 		for (const el of document.querySelectorAll('[role="alert"], [role="dialog"], h1, h2, body > div, .verify-container, .error-message')) {
@@ -126,22 +135,24 @@ func waitForLoginSurface(ctx context.Context, page *hrod.Page, needQR bool) (log
 			const risk = el.innerText.match(/安全验证|人机验证|滑块验证|操作频繁|访问太频繁|账号异常/);
 			if (risk) return {risk:risk[0]};
 		}
-		const qr = shown('` + loginQRCodeSelector + `');
 		const wall = shown('.login-container, .login-qrcode, .login-mask');
+		if (statusOnly && wall) return {guest:true};
+		const qr = shown('` + loginQRCodeSelector + `');
 		if (!wall && !qr) return {user:!!shown(user)};
+		if (statusOnly) return {guest:true};
 		const panel = qr ? qr.closest('.login-container, .login-mask') || (qr.parentElement === document.body ? null : qr.parentElement) : wall;
 		const expired = /二维码\s*(?:已)?(?:过期|失效)|刷新二维码|点击刷新(?:二维码)?/.test(panel?.innerText || '');
-		return {guest:true, expired, src:qr?.getAttribute('src')?.trim() || ''};
+		return {guest:true, expired, src:readImage && !expired ? qr?.getAttribute('src')?.trim() || '' : ''};
 	}`
 	for {
-		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard)
+		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard, mode == loginFetchQR || mode == loginCurrentQR, mode == loginStatusOnly)
 		if err == nil {
 			if risk, _ := res.Value.Get("risk").Val().(string); risk != "" {
 				return loginSurface{}, errors.New("页面出现风险信号: " + risk)
 			}
 			src, _ := res.Value.Get("src").Val().(string)
 			state := loginSurface{User: res.Value.Get("user").Bool(), Guest: res.Value.Get("guest").Bool(), Expired: res.Value.Get("expired").Bool(), Src: src}
-			if state.User || state.Guest && (!needQR || state.Expired || state.Src != "") {
+			if state.User || state.Guest && (mode != loginFetchQR || state.Expired || state.Src != "") {
 				return state, nil
 			}
 		} else if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
@@ -183,7 +194,7 @@ func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error
 	if err := a.prepareLoginPage(ctx, false); err != nil {
 		return "", false, err
 	}
-	state, err := waitForLoginSurface(ctx, a.page, true)
+	state, err := waitForLoginSurface(ctx, a.page, loginFetchQR)
 	if state.Expired {
 		return "", false, errQrcodeExpired
 	}
@@ -192,7 +203,7 @@ func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error
 
 // CurrentQrcodeImage 在已有一个待扫码页面会话时复用它：已登录直接返回，二维码过期单独标记。
 func (a *LoginAction) CurrentQrcodeImage(ctx context.Context) (string, bool, bool, error) {
-	state, err := waitForLoginSurface(ctx, a.page, false)
+	state, err := waitForLoginSurface(ctx, a.page, loginCurrentQR)
 	if state.Expired {
 		return "", false, true, nil
 	}
@@ -210,11 +221,11 @@ func (a *LoginAction) WaitForLogin(ctx context.Context) (bool, error) {
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-ticker.C:
-			_, loggedIn, expired, err := a.CurrentQrcodeImage(ctx)
-			if err != nil || loggedIn {
-				return loggedIn, err
+			state, err := waitForLoginSurface(ctx, a.page, loginAwaitScan)
+			if err != nil || state.User {
+				return state.User, err
 			}
-			if expired {
+			if state.Expired {
 				return false, errQrcodeExpired
 			}
 		}
