@@ -33,8 +33,7 @@ func TestEvalJSDirectKeepsContextError(t *testing.T) {
 	session := newCurrentPageURLSession(t, client)
 	client.err = want
 	client.forceErr = true
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	time.Sleep(2 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
 	defer cancel()
 
 	_, err := evalJSDirect(ctx, session.page, "() => 1")
