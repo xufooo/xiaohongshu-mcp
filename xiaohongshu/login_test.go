@@ -7,6 +7,42 @@ import (
 	"time"
 )
 
+func TestLoginSurfaceAfterProbeDeadline(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		runtimeBlockUntilDone: []bool{true},
+		runtimeResponses:      [][]byte{nil, []byte(`{"result":{"type":"object","value":{"guest":true,"src":"#ready"}}}`)},
+	}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	state, err := waitForLoginSurface(ctx, page, true)
+	if err != nil || state.Src != "#ready" || !state.Guest || client.runtimeCall != 2 {
+		t.Fatalf("state=%+v calls=%d err=%v", state, client.runtimeCall, err)
+	}
+}
+
+func TestLoginQRTransitionAndExpiry(t *testing.T) {
+	page := navigateFixturePage(t)
+	for _, tc := range []struct {
+		html    string
+		expired bool
+	}{
+		{`<div class="login-container">请在手机确认</div>`, false},
+		{`<div class="login-mask" style="height:80px"></div><div><img class="qrcode-img" width="80" height="80" src="#old"><span>二维码已过期</span></div>`, true},
+		{`<div><img class="login-qrcode" width="80" height="80" src="#old"><span>二维码已过期</span></div>`, true},
+	} {
+		if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '`+tc.html+`' }`); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		src, user, expired, err := NewLogin(page).CurrentQrcodeImage(ctx)
+		cancel()
+		if err != nil || src != "" || user || expired != tc.expired {
+			t.Fatalf("%s: src=%q user=%v expired=%v err=%v", tc.html, src, user, expired, err)
+		}
+	}
+}
+
 func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 	page := navigateFixturePage(t)
 	if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '<section class="note-item"><img class="qrcode-img" src="#feed"></section><img class="qrcode-img" width="80" height="80" src="#login">' }`); err != nil {
@@ -17,6 +53,13 @@ func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 	src, loggedIn, expired, err := NewLogin(page).CurrentQrcodeImage(ctx)
 	if err != nil || loggedIn || expired || src != "#login" {
 		t.Fatalf("standalone QR: src=%q loggedIn=%v expired=%v err=%v", src, loggedIn, expired, err)
+	}
+	if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '<div class="login-container"><img class="qrcode-img" style="display:none" src="#hidden"><img class="qrcode-img" width="80" height="80" src="#current"></div><div class="main-container"><div class="user"><div class="link-wrapper"><span class="channel">我</span></div></div></div>' }`); err != nil {
+		t.Fatal(err)
+	}
+	state, err := waitForLoginSurface(ctx, page, true)
+	if err != nil || state.User || !state.Guest || state.Expired || state.Src != "#current" {
+		t.Fatalf("visible QR behind login wall: %+v, err=%v", state, err)
 	}
 	for _, tc := range []struct {
 		html string
@@ -34,9 +77,10 @@ func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		got, err := waitForLoginSurface(ctx, page)
+		state, err := waitForLoginSurface(ctx, page, false)
+		got := state.User
 		cancel()
-		if got != tc.want || (err != nil) != tc.risk || errors.Is(err, context.DeadlineExceeded) {
+		if got != tc.want || (err != nil) != tc.risk || errors.Is(err, context.DeadlineExceeded) || tc.risk && err.Error() != "页面出现风险信号: 安全验证" {
 			t.Fatalf("%s: got %v, err %v", tc.html, got, err)
 		}
 	}
