@@ -1161,6 +1161,34 @@ func TestTargetDestroyedEventWinsOverPostCloseTargetQueryFailure(t *testing.T) {
 	}
 }
 
+func TestLateTargetDestroyedClearsFailedCleanupOnAcquire(t *testing.T) {
+	client := &blockedPageCloseCDPClient{failPreflight: true}
+	page := newBlockedPageCloseFixture(t, client)
+	manager := NewManager(nil)
+	manager.browser = hrod.NewBrowser(&headless_browser.Browser{}, humanize.Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := manager.ClosePageContext(ctx, page); err == nil {
+		t.Fatal("expected failed preflight")
+	}
+	pending := pendingPageForTest(manager, page)
+	if _, err := manager.getBrowser(ctx); err == nil || pending == nil {
+		t.Fatal("unknown target must block acquisition")
+	}
+	if err := client.destroyTarget(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pending.targetDestroyed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	b, err := manager.getBrowser(ctx)
+	if err != nil || b != manager.browser || pendingPageForTest(manager, page) != nil || client.calls() != 0 || client.queries() != 1 {
+		t.Fatalf("late destruction should retire cleanup without CDP calls: %v", err)
+	}
+}
+
 func TestKnownTargetDestroyedSkipsTargetQueryAndPageClose(t *testing.T) {
 	client := &blockedPageCloseCDPClient{failPreflight: true}
 	page := newBlockedPageCloseFixture(t, client)

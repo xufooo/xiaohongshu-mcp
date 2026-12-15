@@ -3464,6 +3464,48 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 	}
 }
 
+func TestReleaseFailedLoginPageClosesBrowserOnce(t *testing.T) {
+	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, t.TempDir())
+	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0))
+	t.Cleanup(func() {
+		if err := runFixtureCloseWithWatchdog(25*time.Second, 2*time.Second, manager.Close); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	page, err := manager.AcquireFor(ctx, "check_login_status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := page.Browser().Rod()
+	controller := page.Rod.Browser()
+	client := &failingOwnedPageCDPClient{upstream: controller.Context(controller.GetContext()), pageCloseFailures: 1}
+	controller.Client(client)
+	root.Rod().Client(client)
+	cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	if err := manager.ReleaseContext(cleanup, page); err != nil {
+		t.Fatal(err)
+	}
+	if pages, browsers := client.callCounts(); pages != 1 || browsers != 1 || !root.CleanupComplete() {
+		t.Fatalf("page closes=%d browser closes=%d complete=%v", pages, browsers, root.CleanupComplete())
+	}
+	next, fresh, err := manager.AcquireForWithSource(ctx, "start_page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Release(next)
+	if !fresh || next.Browser() == page.Browser() {
+		t.Fatal("expected a fresh page and browser")
+	}
+	probe, end := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer end()
+	if other, err := manager.AcquireFor(probe, "competitor"); err == nil || other != nil || ctx.Err() != nil {
+		t.Fatalf("exclusive lease not verified: %v", err)
+	}
+}
+
 func TestProductionOwnedPageCloseFailureRetriesWithoutReleasingProbeLease(t *testing.T) {
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir)

@@ -72,6 +72,7 @@ func NewXiaohongshuService() (*XiaohongshuService, error) {
 	return &XiaohongshuService{
 		browserManager: browser.NewManager(
 			newBrowser,
+			browser.WithWarmPageTTL(0),
 			browser.WithIdleTimeout(configs.GetBrowserIdleTimeout()),
 			browser.WithSessionIdleGrace(configs.GetBrowserSessionIdleGrace()),
 		),
@@ -654,21 +655,25 @@ func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
 	return nil
 }
 
-func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatusResponse, error) {
+func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *LoginStatusResponse, err error) {
 	// 待扫码期间二维码 worker 独占浏览器和页面；这里不能导航或读取同一页面。
 	// 返回保守的未登录状态，避免 CheckLoginStatus 与扫码轮询竞争页面。
 	if s.liveLoginQrcode() != nil {
 		return &LoginStatusResponse{IsLoggedIn: false}, nil
 	}
 
-	page, err := s.acquirePageFor(ctx, "check_login_status")
+	page, newPage, err := s.acquirePageForSource(ctx, "check_login_status")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("acquire login page: %w", err)
 	}
-	defer s.browserManager.Release(page)
+	defer func() {
+		if releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page); releaseErr != nil {
+			result, err = nil, errors.Join(err, fmt.Errorf("release login page: %w", releaseErr))
+		}
+	}()
 
-	loginAction := xiaohongshu.NewLogin(page.Context(ctx))
-	isLoggedIn, err := loginAction.CheckLoginStatus(ctx)
+	loginAction := xiaohongshu.NewLogin(page)
+	isLoggedIn, err := loginAction.CheckLoginStatusOnPage(ctx, newPage)
 	if err != nil {
 		return nil, err
 	}
@@ -1479,10 +1484,8 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 	// 0 = 自适应预算（按本机观测收敛），不再写死 120s：Pi 3B 与 x86 的合理值差一个数量级。
 	err = xiaohongshu.EnsureReadyOn(page.Context(ctx), xiaohongshu.ExploreURL, xiaohongshu.XHSReadyHomeSearch, 0)
 	if err != nil {
-		if releaseErr := s.browserManager.ReleaseContext(ctx, page); releaseErr != nil {
-			return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)
-		}
-		return nil, fmt.Errorf("等待探索页就绪失败: %w", err)
+		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
+		return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)
 	}
 
 	result, err = s.registerReadyBrowseSession(ctx, page, s.browserManager.Release, s.browserManager.UpdateOwner)

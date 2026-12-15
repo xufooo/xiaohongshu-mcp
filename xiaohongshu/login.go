@@ -81,15 +81,23 @@ func (a *LoginAction) CurrentUser(ctx context.Context) (*CurrentUser, error) {
 }
 
 func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
+	return a.CheckLoginStatusOnPage(ctx, false)
+}
+
+func (a *LoginAction) CheckLoginStatusOnPage(ctx context.Context, newPage bool) (bool, error) {
 	pp := a.page.Context(ctx)
-	onExplore, err := onExplorePage(pp)
-	if err != nil {
-		return false, err
+	navigate := newPage
+	if !navigate {
+		onExplore, err := onExplorePage(pp)
+		if err != nil {
+			return false, errors.Wrap(err, "check explore URL")
+		}
+		navigate = !onExplore
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if !onExplore {
+	if navigate {
 		if err := pp.Navigate(ExploreURL); err != nil {
 			return false, errors.Wrap(err, "navigate to explore")
 		}
@@ -114,7 +122,7 @@ func waitForLoginSurface(ctx context.Context, page *hrod.Page) (bool, error) {
 	for {
 		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard)
 		if err != nil {
-			return false, err
+			return false, errors.Wrap(err, "probe login surface")
 		}
 		switch state := res.Value.Str(); state {
 		case "user":
@@ -123,7 +131,7 @@ func waitForLoginSurface(ctx context.Context, page *hrod.Page) (bool, error) {
 			return false, nil
 		case "":
 			if err := page.Context(ctx).Sleep(200 * time.Millisecond); err != nil {
-				return false, err
+				return false, errors.Wrap(err, "wait for login surface")
 			}
 		default:
 			return false, errors.New("页面出现风险信号: " + state)

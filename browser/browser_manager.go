@@ -211,6 +211,11 @@ func (m *Manager) acquireFor(ctx context.Context, owner string) (*hrod.Page, boo
 			m.releaseToken()
 			return nil, false, errors.New("browser manager is closing")
 		}
+		if err := m.cleanupErrorLocked(); err != nil {
+			m.mu.Unlock()
+			m.releaseToken()
+			return nil, false, err
+		}
 		if m.browser != b {
 			m.mu.Unlock()
 			m.releaseToken()
@@ -663,22 +668,6 @@ func pageTargetClosed(ctx context.Context, page *hrod.Page) (bool, error) {
 	return true, nil
 }
 
-func (m *Manager) closePendingPagesForBrowser(ctx context.Context, browser *hrod.Browser) error {
-	m.mu.Lock()
-	pages := make([]*pendingPage, 0, len(m.resetPages))
-	for _, pending := range m.resetPages {
-		if pending.browser == browser {
-			pages = append(pages, pending)
-		}
-	}
-	m.mu.Unlock()
-	var closeErr error
-	for _, pending := range pages {
-		closeErr = errors.Join(closeErr, m.closePendingPageRecord(ctx, pending))
-	}
-	return closeErr
-}
-
 func (m *Manager) browserCleanupRecordLocked(browser *hrod.Browser) *browserCleanupRecord {
 	if browser == nil {
 		return nil
@@ -817,25 +806,16 @@ func (m *Manager) UpdateOwner(owner string) {
 // Release 归还独占权，浏览器保持常驻。
 // 页面进入热页面缓存（到期自动关闭），取不到缓存的下一次 Acquire 会新建页面。
 func (m *Manager) Release(page *hrod.Page) {
-	_ = m.ReleaseContext(context.Background(), page)
+	if err := m.ReleaseContext(context.Background(), page); err != nil {
+		logrus.WithError(err).Warn("browser release failed")
+	}
 }
 
 func (m *Manager) ReleaseContext(ctx context.Context, page *hrod.Page) error {
-	if ctx == nil {
-		ctx = context.Background()
+	if page != nil && m.parkWarmPage(page) {
+		page = nil
 	}
-	var closeErr error
-	if page != nil && !m.parkWarmPage(page) {
-		closeErr = m.closePageWithBrowserFallback(ctx, page)
-	}
-	m.mu.Lock()
-	owner := m.owner
-	configuredIdleTimeout := m.idleTimeout
-	sessionGrace := m.sessionIdleGrace
-	m.mu.Unlock()
-	m.scheduleIdleCloseAfter(idleCloseDelay(owner, configuredIdleTimeout, sessionGrace))
-	m.releaseToken()
-	return closeErr
+	return m.ReleaseAndCloseContext(ctx, page)
 }
 
 // ReleaseAndClose 关闭独占页面并归还浏览器独占权。
@@ -1075,41 +1055,45 @@ func (m *Manager) Close(ctx context.Context) error {
 	return m.Reset(ctx)
 }
 
+func (m *Manager) cleanupErrorLocked() error {
+	for pending, record := range m.browserCleanups {
+		if !browserCleanupComplete(pending) {
+			continue
+		}
+		if m.browser == pending {
+			m.browser = nil
+			m.clearWarmPageLocked()
+			m.cancelIdleCloseLocked()
+		}
+		m.retireBrowserCleanupLocked(pending, record)
+	}
+	err := errors.Join(m.resetErr, m.browserResetErrorLocked())
+	if err == nil && len(m.pendingBrowsers) > 0 {
+		err = errors.New("pending browser cleanup remains")
+	}
+	for i := len(m.resetPages) - 1; err == nil && i >= 0; i-- {
+		pending := m.resetPages[i]
+		if pending.operation == nil && pendingTargetDestroyed(pending) {
+			m.removeResetPageRecordLocked(pending)
+			continue
+		}
+		err = pending.err
+	}
+	if err != nil {
+		return fmt.Errorf("browser reset cleanup pending: %w", err)
+	}
+	return nil
+}
+
 func (m *Manager) getBrowser(ctx context.Context) (*hrod.Browser, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		m.mu.Lock()
-		for pending, record := range m.browserCleanups {
-			if !browserCleanupComplete(pending) {
-				continue
-			}
-			if m.browser == pending {
-				m.browser = nil
-				m.clearWarmPageLocked()
-				m.cancelIdleCloseLocked()
-			}
-			m.retireBrowserCleanupLocked(pending, record)
-		}
-		if err := errors.Join(m.resetErr, m.browserResetErrorLocked()); err != nil {
+		if err := m.cleanupErrorLocked(); err != nil {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("browser reset cleanup pending: %w", err)
-		}
-		if len(m.pendingBrowsers) > 0 {
-			err := m.resetErr
-			if err == nil {
-				err = errors.New("pending browser cleanup remains")
-			}
-			m.mu.Unlock()
-			return nil, fmt.Errorf("browser reset cleanup pending: %w", err)
-		}
-		for _, pending := range m.resetPages {
-			if pending.err != nil {
-				err := pending.err
-				m.mu.Unlock()
-				return nil, fmt.Errorf("browser reset cleanup pending: %w", err)
-			}
+			return nil, err
 		}
 		if m.closed {
 			m.mu.Unlock()
@@ -1258,54 +1242,26 @@ func (m *Manager) discardBrowser(ctx context.Context, target *hrod.Browser) erro
 		m.cancelIdleCloseLocked()
 	}
 	m.mu.Unlock()
-	if !current {
-		pageErr := m.closePendingPagesForBrowser(ctx, target)
-		browserCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := target.CloseContext(browserCtx)
-		cancel()
-		if err == nil {
-			m.mu.Lock()
-			m.retireBrowserCleanupLocked(target, record)
-			m.mu.Unlock()
-			return nil
-		}
-		combinedErr := errors.Join(pageErr, err)
-		m.mu.Lock()
-		if m.browserCleanups[target] != record {
-			m.mu.Unlock()
-			return nil
-		}
-		m.retainPendingBrowserLocked(target)
-		m.setBrowserResetErrorLocked(target, combinedErr)
-		m.mu.Unlock()
-		return combinedErr
-	}
-
-	pageErr := m.closePendingPagesForBrowser(ctx, target)
 	browserCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	browserErr := target.CloseContext(browserCtx)
 	cancel()
-	if browserErr == nil {
-		m.mu.Lock()
-		if m.browserCleanups[target] == record {
-			if m.browser == target {
-				m.browser = nil
-			}
-			m.retireBrowserCleanupLocked(target, record)
-		}
-		m.mu.Unlock()
-		return nil
-	}
-
-	combinedErr := errors.Join(pageErr, browserErr)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.browserCleanups[target] != record {
-		m.mu.Unlock()
 		return nil
 	}
-	m.setBrowserResetErrorLocked(target, combinedErr)
-	m.mu.Unlock()
-	return combinedErr
+	if browserErr == nil {
+		if m.browser == target {
+			m.browser = nil
+		}
+		m.retireBrowserCleanupLocked(target, record)
+		return nil
+	}
+	if !current {
+		m.retainPendingBrowserLocked(target)
+	}
+	m.setBrowserResetErrorLocked(target, browserErr)
+	return browserErr
 }
 
 func checkBrowserHealth(ctx context.Context, browser *hrod.Browser) error {
@@ -1363,7 +1319,6 @@ func (m *Manager) closeIfIdle(version uint64) {
 
 	if b != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		pageErr := m.closePendingPagesForBrowser(ctx, b)
 		err := b.CloseContext(ctx)
 		cancel()
 		m.mu.Lock()
@@ -1374,7 +1329,7 @@ func (m *Manager) closeIfIdle(version uint64) {
 				}
 				m.retireBrowserCleanupLocked(b, browserRecord)
 			} else {
-				m.setBrowserResetErrorLocked(b, errors.Join(pageErr, err))
+				m.setBrowserResetErrorLocked(b, err)
 			}
 		}
 		m.mu.Unlock()
