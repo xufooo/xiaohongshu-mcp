@@ -63,7 +63,7 @@ func newServiceTargetCancelFixture(t *testing.T, method string) (*XiaohongshuSer
 	t.Helper()
 	profileDir := t.TempDir()
 	manager := browser.NewManager(newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir),
-		browser.WithWarmPageTTL(time.Minute), browser.WithIdleTimeout(time.Minute))
+		browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: manager, browseSessions: sessions}
 	t.Cleanup(func() {
@@ -83,16 +83,12 @@ func newServiceTargetCancelFixture(t *testing.T, method string) (*XiaohongshuSer
 	if err := manager.ReleaseContext(ctx, page); err != nil {
 		t.Fatal(err)
 	}
-	if !manager.Stats().WarmPageCached {
-		t.Fatal("fixture must exercise the real Manager warm cache")
-	}
-	controller := page.Rod.Browser()
+	controller := page.Browser().Rod().Rod()
 	gate := &serviceTargetCancelClient{
 		upstream: controller.Context(controller.GetContext()), method: method,
 		entered: make(chan struct{}), abort: make(chan struct{}),
 	}
 	controller.Client(gate)
-	page.Browser().Rod().Rod().Client(gate)
 	t.Cleanup(func() { gate.stop.Do(func() { close(gate.abort) }) })
 	return service, manager, page, gate
 }
@@ -131,9 +127,9 @@ func cancelEnteredServiceTarget(t *testing.T, gate *serviceTargetCancelClient, c
 }
 
 func TestCreateBrowseSessionOnURLCancellationReturnsGateAndLease(t *testing.T) {
-	// Manager probes Target.getTargets; the first getTargetInfo is onURL.
+	// The first explicit browser-level getTargetInfo is onURL.
 	service, manager, seed, gate := newServiceTargetCancelFixture(t, "Target.getTargetInfo")
-	lifetime := seed.Rod.Browser().GetContext()
+	lifetime := seed.Browser().Rod().Rod().GetContext()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -152,13 +148,11 @@ func TestCreateBrowseSessionOnURLCancellationReturnsGateAndLease(t *testing.T) {
 	if _, ok := service.browseSessions.ActiveInfo(); ok {
 		t.Fatal("canceled EnsureReady committed a session")
 	}
-	if lifetime.Err() != nil || seed.Rod.GetContext().Err() != nil {
-		t.Fatal("creation canceled shared browser/page lifetime")
+	if lifetime.Err() != nil {
+		t.Fatal("creation canceled the shared browser lifetime")
 	}
-	// ReleaseContext retains the standalone warm page even after creation fails;
-	// no session owns this lease. The next owner must receive the same target.
-	if !manager.Stats().WarmPageCached {
-		t.Fatal("failed creation lost Manager's warm-page responsibility")
+	if manager.Stats().PagesCreated != 2 {
+		t.Fatal("fixture must cancel a distinct newly created target")
 	}
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelProbe()
@@ -168,8 +162,8 @@ func TestCreateBrowseSessionOnURLCancellationReturnsGateAndLease(t *testing.T) {
 	}
 	releaseGate()
 	page, fresh, err := manager.AcquireForWithSource(probeCtx, "after-canceled-create")
-	if err != nil || fresh || page != seed {
-		t.Fatalf("Manager lease/warm target not returned: page=%v fresh=%t err=%v", page, fresh, err)
+	if err != nil || !fresh || page.Browser() != seed.Browser() || page.Rod.TargetID == seed.Rod.TargetID {
+		t.Fatalf("Manager lease or browser not reusable: page=%v fresh=%t err=%v", page, fresh, err)
 	}
 	defer manager.Release(page)
 	if _, err := (proto.TargetGetTargetInfo{TargetID: page.Rod.TargetID}).Call(page.Rod.Browser().Context(probeCtx)); err != nil {
@@ -181,55 +175,5 @@ func TestCreateBrowseSessionOnURLCancellationReturnsGateAndLease(t *testing.T) {
 	contender, _, err := manager.AcquireForWithSource(contendCtx, "contender")
 	if contender != nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("creation returned lease more than once: page=%v err=%v", contender, err)
-	}
-}
-
-func TestManagerWarmProbeCancellationAfterEntryReturnsLease(t *testing.T) {
-	_, manager, seed, gate := newServiceTargetCancelFixture(t, "Target.getTargets")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	var returnedPage atomic.Bool
-	go func() {
-		page, _, err := manager.AcquireForWithSource(ctx, "canceled-warm-probe")
-		if page != nil {
-			defer manager.Release(page)
-		}
-		returnedPage.Store(page != nil)
-		done <- err
-	}()
-	if err := cancelEnteredServiceTarget(t, gate, cancel, done); !errors.Is(err, context.Canceled) {
-		t.Fatalf("warm probe cancellation lost: %v", err)
-	}
-	if returnedPage.Load() {
-		t.Fatal("canceled warm probe returned a page")
-	}
-	if seed.Rod.Browser().GetContext().Err() != nil {
-		t.Fatal("warm probe canceled browser lifetime")
-	}
-	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelProbe()
-	if _, err := (proto.TargetGetTargetInfo{TargetID: seed.Rod.TargetID}).Call(seed.Rod.Browser().Context(probeCtx)); err != nil {
-		t.Fatalf("fresh-context query failed: %v", err)
-	}
-	// An inconclusive probe restores the same warm entry without closing it.
-	if !manager.Stats().WarmPageCached {
-		t.Fatal("canceled warm probe lost the cached target")
-	}
-	page, fresh, err := manager.AcquireForWithSource(probeCtx, "after-warm-cancel")
-	if page != nil {
-		defer manager.Release(page)
-	}
-	if err != nil || fresh || page != seed {
-		t.Fatalf("warm probe lost lease or target: page=%v fresh=%t err=%v", page, fresh, err)
-	}
-	contendCtx, cancelContend := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancelContend()
-	contender, _, err := manager.AcquireForWithSource(contendCtx, "contender")
-	if contender != nil {
-		defer manager.Release(contender)
-	}
-	if contender != nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("warm probe returned lease more than once: page=%v err=%v", contender, err)
 	}
 }

@@ -113,11 +113,11 @@ type BrowseSessionPageState struct {
 	Browser        *BrowserRuntimeStats              `json:"browser,omitempty"`
 }
 
-// BrowserRuntimeStats 是浏览器层的运行时可观测数据：
-// 用于在树莓派上量化「复用热页面 / 跳过重复导航 / 拦了多少请求 / 缓存是否真的持久」，
-// 而不是靠推断。全部为进程内计数，读它不产生任何页面操作。
+// BrowserRuntimeStats 是浏览器层的进程内计数和配置，读取不产生页面操作。
 type BrowserRuntimeStats struct {
-	PagesCreated       int64 `json:"pages_created"`
+	PagesCreated int64 `json:"pages_created"`
+	// Compatibility with older get_page_state clients: the warm cache and
+	// persistent profile are no longer used, so these fields remain zero.
 	WarmPageReused     int64 `json:"warm_page_reused"`
 	WarmPageCached     bool  `json:"warm_page_cached"`
 	NavigationSkipped  int64 `json:"navigation_skipped"`
@@ -171,6 +171,7 @@ type guidanceQuery struct {
 	Ready       bool
 	Mismatch    bool
 	ExcludeTool string
+	Compact     bool // serialized responses omit actions and only need the selected result
 	// Continue 是"刚完成的那次分页调用还有下一页"这个事实翻译成的下一步（同一个工具 + 新的 cursor）。
 	// 它不受 ExcludeTool 约束：续页是推进，不是原地重复调用同一个工具 —— 这正是
 	// "评论读到第 50 条时下一步被推成 go_back"的根因。页面未就绪或状态不一致时不采用它。
@@ -3191,7 +3192,7 @@ func (s *BrowseSession) uniqueResultCountLocked() int {
 }
 
 func (s *BrowseSession) semanticResultsLocked() []BrowseSessionResult {
-	results := make([]BrowseSessionResult, 0, s.uniqueResultCountLocked())
+	results := make([]BrowseSessionResult, 0, s.nextResultIndex)
 	for index := 0; ; index++ {
 		ref := strconv.Itoa(index)
 		feed, ok := s.results[ref]
@@ -3259,6 +3260,33 @@ func (s *BrowseSession) Guidance(excludeTool string, cont *NextStep) BrowseSessi
 	return s.guidanceLocked(guidanceQuery{Ready: true, ExcludeTool: excludeTool, Continue: cont}, s.semanticResultsLocked())
 }
 
+// ResponseGuidance computes just the fields serialized with a tool result.
+func (s *BrowseSession) ResponseGuidance(excludeTool string, cont *NextStep) BrowseSessionGuidance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var result [1]BrowseSessionResult
+	selected := result[:0]
+	if !s.opened && !s.notification.active {
+		var keyBuffer [8]byte
+		for i := 0; ; i++ {
+			key := strconv.AppendInt(keyBuffer[:0], int64(i), 10)
+			feed, ok := s.results[string(key)]
+			if !ok {
+				break
+			}
+			seen := feed.ID != "" && s.seenNotes[feed.ID]
+			if i == 0 || !seen {
+				result[0] = BrowseSessionResult{Ref: string(key), FeedID: feed.ID, Seen: seen}
+				selected = result[:1]
+			}
+			if !seen || cont != nil {
+				break
+			}
+		}
+	}
+	return s.guidanceLocked(guidanceQuery{Ready: true, ExcludeTool: excludeTool, Continue: cont, Compact: true}, selected)
+}
+
 // guidanceLocked 由会话已跟踪的状态推导「当前能调用什么」，不读页面。
 // ready/mismatch 由调用方的探测结果决定，同一份状态只在这里翻译成工具指引。
 func (s *BrowseSession) guidanceLocked(query guidanceQuery, results []BrowseSessionResult) BrowseSessionGuidance {
@@ -3310,10 +3338,14 @@ func (s *BrowseSession) guidanceLocked(query guidanceQuery, results []BrowseSess
 
 	if len(results) > 0 && !s.opened {
 		available = append(available, "open_note")
-		for _, result := range results {
-			actions = append(actions, s.openNoteAction(result, "打开搜索结果 "+result.Ref))
+		if !query.Compact {
+			for _, result := range results {
+				actions = append(actions, s.openNoteAction(result, "打开搜索结果 "+result.Ref))
+			}
 		}
-		next = nextStepFrom(query.ExcludeTool, s.openNoteStep(firstUnseenResult(results), "已有搜索结果但尚未打开笔记"))
+		if query.Continue == nil || !query.Compact {
+			next = nextStepFrom(query.ExcludeTool, s.openNoteStep(firstUnseenResult(results), "已有搜索结果但尚未打开笔记"))
+		}
 	}
 
 	if s.read {
@@ -3404,10 +3436,12 @@ func (s *BrowseSession) notificationGuidanceLocked(query guidanceQuery) BrowseSe
 		if nick == "" {
 			nick = item.From.UserID
 		}
-		actions = append(actions,
-			BrowseSessionAction{Ref: "like_notification:" + item.NotificationRef, Tool: "like_notification", Label: "点赞通知评论 " + nick, NotificationRef: item.NotificationRef, Confirm: true},
-			BrowseSessionAction{Ref: "reply_notification:" + item.NotificationRef, Tool: "reply_notification", Label: "回复通知评论 " + nick, NotificationRef: item.NotificationRef, Confirm: true},
-		)
+		if !query.Compact {
+			actions = append(actions,
+				BrowseSessionAction{Ref: "like_notification:" + item.NotificationRef, Tool: "like_notification", Label: "点赞通知评论 " + nick, NotificationRef: item.NotificationRef, Confirm: true},
+				BrowseSessionAction{Ref: "reply_notification:" + item.NotificationRef, Tool: "reply_notification", Label: "回复通知评论 " + nick, NotificationRef: item.NotificationRef, Confirm: true},
+			)
+		}
 		if next == nil {
 			next = &NextStep{
 				Tool:   "reply_notification",
@@ -3415,6 +3449,9 @@ func (s *BrowseSession) notificationGuidanceLocked(query guidanceQuery) BrowseSe
 				Reason: "通知页有可回复的评论：" + nick,
 				Hint:   "写操作先带 confirm_token 确认；只点赞用 like_notification（notification_ref 相同）",
 			}
+		}
+		if query.Compact {
+			break
 		}
 	}
 	actions = append(actions,

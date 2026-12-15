@@ -72,7 +72,6 @@ func NewXiaohongshuService() (*XiaohongshuService, error) {
 	return &XiaohongshuService{
 		browserManager: browser.NewManager(
 			newBrowser,
-			browser.WithWarmPageTTL(0),
 			browser.WithIdleTimeout(configs.GetBrowserIdleTimeout()),
 			browser.WithSessionIdleGrace(configs.GetBrowserSessionIdleGrace()),
 		),
@@ -318,7 +317,10 @@ func (s *XiaohongshuService) commitCommentBatchResult(
 	}
 
 	result := &FeedDetailResponse{FeedID: feedID, Data: detail, Network: network}
-	replaySnapshot := deepCopyFinalResult(result)
+	var replaySnapshot *FeedDetailResponse
+	if cursorID != "" {
+		replaySnapshot = deepCopyFinalResult(result)
+	}
 
 	if nextCursorID != "" {
 		s.setCommentCursor(nextCursorID, nextCursor, scope)
@@ -662,7 +664,7 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 		return &LoginStatusResponse{IsLoggedIn: false}, nil
 	}
 
-	page, newPage, err := s.acquirePageForSource(ctx, "check_login_status")
+	page, err := s.acquirePageFor(ctx, "check_login_status")
 	if err != nil {
 		return nil, fmt.Errorf("acquire login page: %w", err)
 	}
@@ -673,7 +675,7 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 	}()
 
 	loginAction := xiaohongshu.NewLogin(page)
-	isLoggedIn, err := loginAction.CheckLoginStatusOnPage(ctx, newPage)
+	isLoggedIn, err := loginAction.CheckLoginStatusOnPage(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1475,18 +1477,17 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 		return nil, err
 	}
 
-	page, newPage, err := s.acquirePageForSource(ctx, "session")
+	page, err := s.acquirePageFor(ctx, "session")
 	targetID := ""
 	if page != nil {
 		targetID = string(page.Rod.TargetID)
 	}
-	logrus.Debugf("start_page phase=page_acquire end target_id=%s new_page=%t err=%v", targetID, newPage, err)
+	logrus.Debugf("start_page phase=page_acquire end target_id=%s err=%v", targetID, err)
 	if err != nil {
 		return nil, err
 	}
 
-	// 热页面已经就绪在发现页时跳过重复导航（Pi 上一次整页加载是分钟级成本）。
-	// 0 = 自适应预算（按本机观测收敛），不再写死 120s：Pi 3B 与 x86 的合理值差一个数量级。
+	// The reusable-session path already returned above. Initialize the new target.
 	err = xiaohongshu.EnsureReadyOn(page.Context(ctx), xiaohongshu.ExploreURL, xiaohongshu.XHSReadyHomeSearch, 0)
 	if err != nil {
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
@@ -1703,11 +1704,8 @@ func (s *XiaohongshuService) browserRuntimeStats() *xiaohongshu.BrowserRuntimeSt
 	stats := s.browserManager.Stats()
 	return &xiaohongshu.BrowserRuntimeStats{
 		PagesCreated:       stats.PagesCreated,
-		WarmPageReused:     stats.WarmPageReused,
-		WarmPageCached:     stats.WarmPageCached,
 		NavigationSkipped:  xiaohongshu.NavigationSkippedCount(),
 		BlockedURLPatterns: len(configs.BrowserBlockedURLPatterns()),
-		ProfilePersistent:  false,
 		IdleTimeoutSecs:    stats.IdleTimeoutSecs,
 		Waits:              xiaohongshu.WaitStatsSnapshot(),
 	}
@@ -1721,7 +1719,7 @@ func (s *XiaohongshuService) SessionGuidance(id, excludeTool string, cont *xiaoh
 	if err != nil {
 		return xiaohongshu.BrowseSessionGuidance{}
 	}
-	return session.Guidance(excludeTool, cont)
+	return session.ResponseGuidance(excludeTool, cont)
 }
 
 // SessionListFeeds 在 session 浏览器中获取首页 Feeds 列表
@@ -2197,14 +2195,9 @@ func formatRiskReason(signal xiaohongshu.RiskSignal) string {
 }
 
 func (s *XiaohongshuService) acquirePageFor(ctx context.Context, owner string) (*hrod.Page, error) {
-	page, _, err := s.acquirePageForSource(ctx, owner)
-	return page, err
-}
-
-func (s *XiaohongshuService) acquirePageForSource(ctx context.Context, owner string) (*hrod.Page, bool, error) {
-	page, newPage, err := s.browserManager.AcquireForWithSource(ctx, owner)
+	page, err := s.browserManager.AcquireFor(ctx, owner)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := s.checkFixedIdentity(ctx, page); err != nil {
 		logrus.Warnf("browser identity check skipped: %v", err)
@@ -2213,9 +2206,9 @@ func (s *XiaohongshuService) acquirePageForSource(ctx context.Context, owner str
 		cleanupErr := closeDetachedPage(func(cleanupCtx context.Context) error {
 			return s.browserManager.ReleaseContext(cleanupCtx, page)
 		})
-		return nil, false, errors.Join(err, cleanupErr)
+		return nil, errors.Join(err, cleanupErr)
 	}
-	return page, newPage, nil
+	return page, nil
 }
 
 // identityProbeDue 判断是否该重新采集身份指纹；interval<=0 表示每次都采集。

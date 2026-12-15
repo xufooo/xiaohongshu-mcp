@@ -3,6 +3,8 @@ package browser
 import (
 	"context"
 	"errors"
+	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,5 +109,88 @@ func TestAcquireBlocksOnUnknownBrowserCleanup(t *testing.T) {
 	manager.mu.Unlock()
 	if !retained || calls.Load() != 1 || owner != "lease-probe" || len(manager.token) != 0 {
 		t.Fatal("unknown cleanup must retain responsibility without another factory or lease release")
+	}
+}
+
+func TestBrowserReapedWhenOnlyStartupCallerCancels(t *testing.T) {
+	bin := os.Getenv("ROD_BROWSER_BIN")
+	if bin == "" {
+		t.Skip("set ROD_BROWSER_BIN to run the isolated Chromium lifecycle fixture")
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(resume) }) }
+	launched := make(chan *hrod.Browser, 1)
+	manager := NewManager(func(ctx context.Context) (*hrod.Browser, error) {
+		close(entered)
+		<-resume
+		hb, err := headless_browser.New(ctx,
+			headless_browser.WithChromeBinPath(bin),
+			headless_browser.WithProxy("127.0.0.1:1"),
+			headless_browser.WithStealthJS(false),
+		)
+		if err != nil {
+			return nil, err
+		}
+		b := hrod.NewBrowser(hb, humanize.Config{})
+		launched <- b
+		return b, nil
+	}, WithIdleTimeout(100*time.Millisecond))
+	t.Cleanup(func() {
+		unblock()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := manager.Close(ctx); err != nil {
+			t.Errorf("fixture cleanup: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := manager.Acquire(ctx)
+		waiter <- err
+	}()
+	watchdog, stop := context.WithTimeout(context.Background(), 25*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-watchdog.Done():
+		t.Fatal("startup factory did not enter")
+	}
+	cancel()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller did not receive cancellation: %v", err)
+		}
+	case <-watchdog.Done():
+		t.Fatal("caller did not return after canceling")
+	}
+	unblock()
+	var b *hrod.Browser
+	select {
+	case b = <-launched:
+	case <-watchdog.Done():
+		t.Fatal("isolated browser did not launch")
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		manager.mu.Lock()
+		retired := manager.starting == nil && manager.browser == nil
+		manager.mu.Unlock()
+		if retired && b.Rod().CleanupComplete() {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-watchdog.Done():
+			t.Fatal("browser startup outlived the only caller and was never reaped")
+		}
+	}
+	if got := manager.Stats().PagesCreated; got != 0 {
+		t.Fatalf("canceled startup created %d pages", got)
 	}
 }

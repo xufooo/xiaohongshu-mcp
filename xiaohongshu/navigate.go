@@ -140,8 +140,7 @@ func onHomeFeedPage(page *hrod.Page) (bool, error) {
 }
 
 // EnsureReadyOn 目标页已经就绪时跳过重复导航，否则导航过去再等就绪。
-// 热页面复用（Manager.Release 保留页面）后，这条判断会经常命中：
-// 例如 check_login_status 刚加载过 /explore，紧接着 start_page 不必再加载一次。
+// 只复用同一活跃会话的页面，不缓存其他操作已归还的页面。
 func EnsureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout time.Duration) error {
 	ctx := page.Rod.GetContext()
 	pageID := page.Rod.TargetID

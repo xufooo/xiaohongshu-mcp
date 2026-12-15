@@ -860,9 +860,7 @@ npx mcporter list xiaohongshu-mcp
 
 连接成功后，可使用以下 MCP 工具：
 
-校准脚本须连同 `scripts/pi-calibration-reviewed-324b84fd.py` 一起交付；协议、监听归属与进程监督不依赖本地未跟踪助手或外部 fixtures。对应独立契约测试为 `scripts/pi-calibration-reviewed-324b84fd_test.py`；源码审查不代表已完成真机验收。
-
-校准脚本 `scripts/pi-calibrate.sh` 使用已支持的 `-port 127.0.0.1:PORT` 监听地址启动服务（默认 `PORT=18160`），与默认 `http://127.0.0.1:18160/mcp` 一致；自定义数字 loopback `MCP_URL` 时绑定该地址，启动模式仅支持 HTTP。`--accept-existing` 必须显式提供数字 loopback `MCP_URL` 和一致的 `PORT`，服务 MainPID 必须在同一 network namespace 内持有覆盖该地址的监听。IPv6 通配监听请用 `MCP_URL=http://[::1]:18160/mcp PORT=18160`，不能推断 IPv6 通配 socket 覆盖 IPv4；不支持代理或远端端点。
+Pi 3B 可先执行 `PORT=18160 ./scripts/pi-calibrate.sh /path/to/xiaohongshu-mcp`（需 curl 和 jq）。它在临时目录启动指定二进制，只绑定本机回环地址，验证 HTTP 健康和 MCP 初始化，不启动浏览器、不调用 MCP 工具或访问站点。结果不是 Pi 3B 整机性能验收。文档中的上游 Compose 镜像也不是本分支构建产物。
 
 - `check_login_status` - 检查小红书登录状态（无参数）
 - `get_login_qrcode` - 获取登录二维码，返回 Base64 图片和超时时间（无参数）

@@ -500,256 +500,7 @@ func TestIdleCloseDelay(t *testing.T) {
 	}
 }
 
-// TestWarmPageReusableExpiry 热页面缓存的过期/禁用判断（不触碰真实页面）。
-func TestWarmPageReusableExpiry(t *testing.T) {
-	now := time.Now()
-	page := &hrod.Page{}
-	cases := []struct {
-		name     string
-		page     *hrod.Page
-		parkedAt time.Time
-		ttl      time.Duration
-		want     bool
-	}{
-		{"无缓存页面", nil, now, time.Minute, false},
-		{"TTL 关闭", page, now, 0, false},
-		{"TTL 负数", page, now, -time.Second, false},
-		{"已过期", page, now.Add(-2 * time.Minute), time.Minute, false},
-	}
-	for _, c := range cases {
-		if got := warmPageReusable(context.Background(), c.page, nil, c.parkedAt, now, c.ttl); got != c.want {
-			t.Errorf("%s: warmPageReusable = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-func TestWarmPageReusableUsesProbeContext(t *testing.T) {
-	client := &blockedPageCloseCDPClient{}
-	page := newBlockedPageCloseFixture(t, client)
-	now := time.Now()
-	if !warmPageReusable(context.Background(), page, nil, now, now, time.Minute) {
-		t.Fatal("live target must remain reusable")
-	}
-	probeCtx, cancelProbe := context.WithCancel(context.Background())
-	cancelProbe()
-	if warmPageReusable(probeCtx, page, nil, now, now, time.Minute) {
-		t.Fatal("target query ignored the canceled page probe context")
-	}
-	probeCtx, cancelProbe = context.WithCancel(context.Background())
-	defer cancelProbe()
-	client.targetListCancel = cancelProbe
-	if warmPageReusable(probeCtx, page, nil, now, now, time.Minute) {
-		t.Fatal("successful target response masked probe cancellation")
-	}
-	if page.Rod.GetContext().Err() != nil || page.Rod.Browser().GetContext().Err() != nil {
-		t.Fatal("probe cancellation changed the page or browser lifetime")
-	}
-}
-
-func TestWarmPageUnknownProbeKeepsOriginalTargetAndExpiry(t *testing.T) {
-	for _, failure := range []error{context.DeadlineExceeded, errors.New("query unavailable"), errors.New("No target with given id found")} {
-		client := &blockedPageCloseCDPClient{}
-		page := newBlockedPageCloseFixture(t, client)
-		client.targetListErr = failure
-		manager := NewManager(nil, WithWarmPageTTL(time.Minute))
-		if !manager.parkWarmPage(page) {
-			t.Fatal("could not park fixture")
-		}
-		manager.mu.Lock()
-		parkedAt := manager.warmPageAt
-		manager.mu.Unlock()
-		t.Cleanup(func() {
-			manager.mu.Lock()
-			manager.clearWarmPageLocked()
-			manager.mu.Unlock()
-		})
-		if err := manager.lockForOwner(context.Background(), "probe-owner"); err != nil {
-			t.Fatal(err)
-		}
-		got, err := manager.takeWarmPage(context.Background(), nil)
-		if len(manager.token) != 0 || manager.owner != "probe-owner" {
-			t.Fatal("ambiguous probe must leave the acquisition token with its caller")
-		}
-		manager.releaseToken()
-		if got != nil || !errors.Is(err, failure) || client.calls() != 0 {
-			t.Fatalf("unknown target was closed/reused: page=%v err=%v closes=%d", got, err, client.calls())
-		}
-		manager.mu.Lock()
-		retained := manager.warmPage == page && manager.warmPageAt.Equal(parkedAt) && manager.warmPageTimer != nil
-		manager.mu.Unlock()
-		if !retained || pendingPageForTest(manager, page) != nil {
-			t.Fatal("cache entry/expiry lost or cleanup responsibility duplicated")
-		}
-		client.targetListErr = nil
-		got, err = manager.takeWarmPage(context.Background(), nil)
-		if got != page || err != nil || client.calls() != 0 {
-			t.Fatalf("retry failed to return the original target: page=%v err=%v", got, err)
-		}
-	}
-}
-
-func TestWarmPageConfirmedAbsentRetiresOwnership(t *testing.T) {
-	client := &blockedPageCloseCDPClient{}
-	page := newBlockedPageCloseFixture(t, client)
-	manager := NewManager(nil, WithIdleTimeout(0), WithWarmPageTTL(time.Minute))
-	if !manager.parkWarmPage(page) {
-		t.Fatal("could not park fixture")
-	}
-	client.markTargetClosed()
-	if err := manager.lockForOwner(context.Background(), "new-owner"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := manager.takeWarmPage(context.Background(), nil)
-	if got != nil || err != nil || client.calls() != 0 {
-		t.Fatalf("absent target must fall through without another close: page=%v err=%v", got, err)
-	}
-	manager.mu.Lock()
-	retired := manager.warmPage == nil && manager.warmPageTimer == nil && len(manager.resetPages) == 0
-	owner := manager.owner
-	manager.mu.Unlock()
-	if !retired || len(manager.token) != 0 || owner != "new-owner" {
-		t.Fatal("absence must retire cache/cleanup ownership while retaining the caller's lease")
-	}
-	// The acquisition caller, not the probe/cleanup path, returns this token.
-	manager.releaseToken()
-	if len(manager.token) != 1 {
-		t.Fatal("acquisition must return exactly one token")
-	}
-	if err := manager.lockForOwner(context.Background(), "next-owner"); err != nil {
-		t.Fatal(err)
-	}
-	defer manager.releaseToken()
-	if got, err := manager.takeWarmPage(context.Background(), nil); got != nil || err != nil {
-		t.Fatalf("next acquisition must reach normal page creation: page=%v err=%v", got, err)
-	}
-}
-
-func TestAcquireReplacesConfirmedAbsentWarmTargetOnly(t *testing.T) {
-	chromeBin := os.Getenv("ROD_BROWSER_BIN")
-	if chromeBin == "" {
-		var ok bool
-		chromeBin, ok = launcher.LookPath()
-		if !ok {
-			t.Skip("Chrome/Chromium unavailable for warm target acquisition fixture")
-		}
-	}
-	factoryCalls := 0
-	profileDir := t.TempDir()
-	manager := NewManager(func(ctx context.Context) (*hrod.Browser, error) {
-		factoryCalls++
-		hb, err := headless_browser.New(ctx,
-			headless_browser.WithChromeBinPath(chromeBin),
-			headless_browser.WithHeadless(true),
-			headless_browser.WithUserDataDir(profileDir),
-			headless_browser.WithStealthJS(false),
-		)
-		if hb == nil {
-			return nil, err
-		}
-		return hrod.NewBrowser(hb, humanize.Config{}), err
-	}, WithIdleTimeout(0), WithWarmPageTTL(time.Minute))
-	t.Cleanup(func() {
-		if len(manager.token) == 0 {
-			manager.releaseToken()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := manager.Close(ctx); err != nil {
-			t.Errorf("fixture cleanup: %v", err)
-		}
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	page, _, err := manager.AcquireForWithSource(ctx, "first-owner")
-	if err != nil || page == nil {
-		t.Fatalf("initial acquisition: %v", err)
-	}
-	originalBrowser := page.Browser()
-	destroyed, stopWatch := watchPageTargetDestroyed(page)
-	defer stopWatch()
-	manager.Release(page)
-	if _, err := (proto.TargetCloseTarget{TargetID: page.Rod.TargetID}).Call(page.Rod.Browser().Context(ctx)); err != nil {
-		t.Fatalf("remove parked target: %v", err)
-	}
-	select {
-	case <-destroyed:
-	case <-ctx.Done():
-		t.Fatalf("parked target destruction was not confirmed: %v", ctx.Err())
-	}
-	// The next acquisition independently confirms absence from the target list.
-	next, created, err := manager.AcquireForWithSource(ctx, "next-owner")
-	if err != nil || next == nil {
-		t.Fatalf("acquire after confirmed target removal: %v", err)
-	}
-	if !created || next.Rod.TargetID == page.Rod.TargetID || next.Browser() != originalBrowser || factoryCalls != 1 {
-		t.Fatal("acquisition must create one replacement page in the same healthy browser")
-	}
-	if pendingPageForTest(manager, page) != nil || len(manager.token) != 0 || manager.owner != "next-owner" {
-		t.Fatal("old cleanup ownership must be gone and new owner must retain the only token")
-	}
-	manager.Release(next)
-	if len(manager.token) != 1 {
-		t.Fatal("replacement owner must return exactly one token")
-	}
-}
-
-func TestWarmPageReusableRejectsCanceledPageLifetime(t *testing.T) {
-	for _, cancelDuringProbe := range []bool{false, true} {
-		name := "before probe"
-		if cancelDuringProbe {
-			name = "during successful probe"
-		}
-		t.Run(name, func(t *testing.T) {
-			client := &blockedPageCloseCDPClient{}
-			page := newBlockedPageCloseFixture(t, client)
-			pageCtx, cancelPage := context.WithCancel(page.Rod.GetContext())
-			defer cancelPage()
-			page = page.Context(pageCtx)
-			if cancelDuringProbe {
-				client.targetListCancel = cancelPage
-			} else {
-				cancelPage()
-			}
-			probeCtx, cancelProbe := context.WithTimeout(context.Background(), time.Second)
-			defer cancelProbe()
-			now := time.Now()
-			if warmPageReusable(probeCtx, page, nil, now, now, time.Minute) {
-				t.Fatal("live browser target must not revive a canceled page session")
-			}
-			if probeCtx.Err() != nil || page.Rod.Browser().GetContext().Err() != nil {
-				t.Fatal("page cancellation changed the probe or browser lifetime")
-			}
-		})
-	}
-}
-
-// TestClearWarmPageLockedClearsCache 缓存被取走后不得残留引用。
-func TestClearWarmPageLockedClearsCache(t *testing.T) {
-	m := NewManager(nil, WithWarmPageTTL(time.Minute))
-	page := &hrod.Page{}
-	if !m.parkWarmPage(page) {
-		t.Fatal("TTL>0 时应能缓存热页面")
-	}
-	if got := m.clearWarmPageLocked(); got != page {
-		t.Fatalf("clearWarmPageLocked 应返回缓存的页面")
-	}
-	if m.warmPage != nil || m.warmPageTimer != nil {
-		t.Fatal("清理后不应残留页面或定时器")
-	}
-	if got := m.clearWarmPageLocked(); got != nil {
-		t.Fatal("重复清理应返回 nil")
-	}
-}
-
-// TestParkWarmPageDisabledWhenTTLZero TTL<=0 时 Release 直接关页面，不缓存。
-func TestParkWarmPageDisabledWhenTTLZero(t *testing.T) {
-	m := NewManager(nil, WithWarmPageTTL(0))
-	if m.parkWarmPage(&hrod.Page{}) {
-		t.Fatal("TTL<=0 时不应缓存热页面")
-	}
-}
-
-func TestWarmTimerAndResetWaitForOneBlockedPageClose(t *testing.T) {
+func TestClosePageAndResetWaitForOneBlockedPageClose(t *testing.T) {
 	client := &blockedPageCloseCDPClient{
 		closeStarted:   make(chan struct{}, 1),
 		closeRelease:   make(chan struct{}, 1),
@@ -764,14 +515,13 @@ func TestWarmTimerAndResetWaitForOneBlockedPageClose(t *testing.T) {
 		default:
 		}
 	}()
-	manager := NewManager(nil, WithWarmPageTTL(5*time.Millisecond))
-	if !manager.parkWarmPage(page) {
-		t.Fatal("受控页面应进入 warm cache")
-	}
+	manager := NewManager(nil)
+	pageDone := make(chan error, 1)
+	go func() { pageDone <- manager.ClosePageContext(context.Background(), page) }()
 	select {
 	case <-client.closeStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("warm timer 未触发受控 Page.close CDP 请求")
+		t.Fatal("独立清理未触发受控 Page.close CDP 请求")
 	}
 	shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	resetDone := make(chan error, 1)
@@ -795,7 +545,7 @@ func TestWarmTimerAndResetWaitForOneBlockedPageClose(t *testing.T) {
 		t.Fatalf("Reset 应在等待同一页面 Close 时服从 deadline: %v", err)
 	}
 	if calls := client.calls(); calls != 1 {
-		t.Fatalf("timer 与 Reset 不得并发重复 Page.close: calls=%d", calls)
+		t.Fatalf("页面清理与 Reset 不得并发重复 Page.close: calls=%d", calls)
 	}
 	manager.mu.Lock()
 	resetOp := manager.resetOp
@@ -807,21 +557,13 @@ func TestWarmTimerAndResetWaitForOneBlockedPageClose(t *testing.T) {
 			t.Fatal("Reset operation 未在独立 watchdog 内完成")
 		}
 	}
-	manager.mu.Lock()
-	var pageOperation *resetOperation
-	for _, pending := range manager.resetPages {
-		if pending.page == page {
-			pageOperation = pending.operation
-			break
+	select {
+	case err := <-pageDone:
+		if err == nil {
+			t.Fatal("受控 Page.close 未确认 target 销毁，应保留清理责任")
 		}
-	}
-	manager.mu.Unlock()
-	if pageOperation != nil {
-		select {
-		case <-pageOperation.done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("page cleanup operation 未在独立 watchdog 内完成")
-		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("page cleanup operation 未在独立 watchdog 内完成")
 	}
 	manager.mu.Lock()
 	pendingRecords, resetErr := len(manager.resetPages), manager.resetErr
@@ -885,7 +627,7 @@ func TestSessionCloseFailureAfterPageCloseStartsRetriesLeaseOnce(t *testing.T) {
 		default:
 		}
 	}()
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	leaseCtx, cancelLease := context.WithTimeout(context.Background(), time.Second)
 	if err := manager.lockForOwner(leaseCtx, "browser_operation"); err != nil {
 		cancelLease()
@@ -1045,7 +787,7 @@ func TestPendingPageMissingBeforeRetrySkipsPageClose(t *testing.T) {
 		default:
 		}
 	}()
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- manager.ClosePageContext(firstCtx, page) }()
@@ -1107,7 +849,7 @@ func TestTargetDestroyedEventWinsOverPostCloseTargetQueryFailure(t *testing.T) {
 		default:
 		}
 	}()
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	closeDone := make(chan error, 1)
@@ -1192,7 +934,7 @@ func TestLateTargetDestroyedClearsFailedCleanupOnAcquire(t *testing.T) {
 func TestKnownTargetDestroyedSkipsTargetQueryAndPageClose(t *testing.T) {
 	client := &blockedPageCloseCDPClient{failPreflight: true}
 	page := newBlockedPageCloseFixture(t, client)
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	manager.mu.Lock()
 	pending := manager.retainResetPageLocked(page, page.Browser())
 	manager.mu.Unlock()
@@ -1222,11 +964,11 @@ func TestKnownTargetDestroyedSkipsTargetQueryAndPageClose(t *testing.T) {
 	}
 }
 
-func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T) {
-	for _, parkFirst := range []bool{false, true} {
-		name := "invalidate before park"
-		if parkFirst {
-			name = "invalidate after park"
+func TestFatalInvalidationUpgradesOrdinaryClose(t *testing.T) {
+	for _, closeFirst := range []bool{false, true} {
+		name := "invalidate before target close"
+		if closeFirst {
+			name = "invalidate after target close"
 		}
 		t.Run(name, func(t *testing.T) {
 			client := &blockedPageCloseCDPClient{destroyOnClose: 1}
@@ -1251,7 +993,7 @@ func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T
 					if discard {
 						return manager.ReleaseAndCloseContext(closeCtx, p)
 					}
-					if parkFirst {
+					if closeFirst {
 						if err := manager.ReleaseContext(closeCtx, p); err != nil {
 							return err
 						}
@@ -1262,7 +1004,7 @@ func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T
 					case <-closeCtx.Done():
 						return closeCtx.Err()
 					}
-					if !parkFirst {
+					if !closeFirst {
 						return manager.ReleaseContext(closeCtx, p)
 					}
 					return nil
@@ -1292,7 +1034,6 @@ func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T
 					t.Error("ordinary close worker did not join")
 				}
 				manager.mu.Lock()
-				manager.clearWarmPageLocked()
 				manager.cancelIdleCloseLocked()
 				manager.mu.Unlock()
 			})
@@ -1300,9 +1041,6 @@ func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T
 			case <-entered:
 			case <-time.After(time.Second):
 				t.Fatal("ordinary close did not reach its release barrier")
-			}
-			if parkFirst && !manager.Stats().WarmPageCached {
-				t.Fatal("default warm cache must contain the released page before invalidation")
 			}
 			if !sessions.CloseInvalidatedAsync(session.ID()) {
 				t.Fatal("fatal invalidation must find the session already undergoing ordinary close")
@@ -1319,8 +1057,8 @@ func TestFatalInvalidationUpgradesOrdinaryCloseWithDefaultWarmCache(t *testing.T
 			if err := sessions.CloseAllContext(ctx); err != nil {
 				t.Fatalf("join fatal worker: %v", err)
 			}
-			if manager.Stats().WarmPageCached || client.calls() != 1 || releases.Load() != 1 {
-				t.Fatalf("discard must evict warm page, close target and release lease once: warm=%t closes=%d releases=%d", manager.Stats().WarmPageCached, client.calls(), releases.Load())
+			if client.calls() != 1 || releases.Load() != 1 {
+				t.Fatalf("discard must close target and release lease once: closes=%d releases=%d", client.calls(), releases.Load())
 			}
 			if err := manager.lockForOwner(ctx, "post-fatal-probe"); err != nil {
 				t.Fatalf("returned lease must be available: %v", err)
@@ -1346,11 +1084,11 @@ func TestWrongTargetDestroyedEventKeepsPendingPage(t *testing.T) {
 		postCloseErr:          verifyErr,
 		// Return an error so Rod does not wait for a matching destroyed event
 		// inside Page.Close before Manager can query the target state.
-		closeErrAt:            1,
-		closeErr:              errors.New("injected Page.close failure"),
+		closeErrAt: 1,
+		closeErr:   errors.New("injected Page.close failure"),
 	}
 	page := newBlockedPageCloseFixture(t, client)
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	observed := make(chan proto.TargetTargetDestroyed, 2)
 	destroyed, stop := watchPageTargetDestroyedWithObserver(page, func(event proto.TargetTargetDestroyed) {
 		observed <- event
@@ -1446,7 +1184,7 @@ func TestEndedTargetEventStreamDoesNotRetirePendingPage(t *testing.T) {
 		postCloseErr:          verifyErr,
 	}
 	page := newBlockedPageCloseFixture(t, client)
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	manager.mu.Lock()
 	pending := manager.retainResetPageLocked(page, page.Browser())
 	manager.mu.Unlock()
@@ -1584,7 +1322,7 @@ func TestEndedTargetEventStreamDoesNotRetirePendingPage(t *testing.T) {
 func TestUnknownTargetQueryDoesNotIncreasePageCloseCalls(t *testing.T) {
 	client := &blockedPageCloseCDPClient{failPreflight: true}
 	page := newBlockedPageCloseFixture(t, client)
-	manager := NewManager(nil, WithWarmPageTTL(0))
+	manager := NewManager(nil)
 	// A manager close flag and a browser without cleanup evidence are not success.
 	unknownBrowser := hrod.NewBrowser(&headless_browser.Browser{}, humanize.Config{})
 	manager.mu.Lock()
@@ -1638,7 +1376,7 @@ func TestOldPageCloseAfterResetDoesNotBlockAcquire(t *testing.T) {
 			return nil, err
 		}
 		return hrod.NewBrowser(hb, humanize.Config{}), err
-	}, WithWarmPageTTL(time.Minute))
+	})
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1766,7 +1504,7 @@ func TestAcquireRetiresCompletedCurrentBrowserCleanup(t *testing.T) {
 	}
 	client := &failedAcquireCDPClient{
 		blockedPageCloseCDPClient: &blockedPageCloseCDPClient{},
-		closeErr:                 context.Canceled,
+		closeErr:                  context.Canceled,
 	}
 	t.Cleanup(client.Close)
 	profileDir := t.TempDir()
@@ -1789,7 +1527,7 @@ func TestAcquireRetiresCompletedCurrentBrowserCleanup(t *testing.T) {
 			oldBrowser = b
 		}
 		return b, err
-	}, WithIdleTimeout(0), WithWarmPageTTL(time.Minute))
+	}, WithIdleTimeout(0))
 	t.Cleanup(func() {
 		// A failed assertion may leave a successfully acquired page leased.
 		if len(manager.token) == 0 {
@@ -1893,7 +1631,7 @@ func TestAcquireRetriesAfterCompletedStartupFailure(t *testing.T) {
 			return nil, err
 		}
 		return hrod.NewBrowser(hb, humanize.Config{}), err
-	}, WithWarmPageTTL(0))
+	})
 	t.Cleanup(func() {
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
 		manager.mu.Lock()
@@ -1943,7 +1681,7 @@ func TestAcquireRetriesAfterCompletedStartupFailure(t *testing.T) {
 func TestManagerStatsDefaults(t *testing.T) {
 	m := NewManager(nil, WithIdleTimeout(30*time.Minute))
 	stats := m.Stats()
-	if stats.PagesCreated != 0 || stats.WarmPageReused != 0 || stats.WarmPageCached {
+	if stats.PagesCreated != 0 {
 		t.Fatalf("初始计数应为零: %+v", stats)
 	}
 	if stats.IdleTimeoutSecs != int64((30 * time.Minute).Seconds()) {

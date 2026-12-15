@@ -18,7 +18,7 @@ import (
 func TestFocusedManagerHandoffDuringFatalUpgrade(t *testing.T) {
 	profileDir := t.TempDir()
 	manager := browser.NewManager(newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir),
-		browser.WithWarmPageTTL(time.Minute), browser.WithIdleTimeout(time.Minute))
+		browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -46,16 +46,7 @@ func TestFocusedManagerHandoffDuringFatalUpgrade(t *testing.T) {
 	if seed.Browser() == nil || seed.Rod == nil || seed.Rod.Browser() == nil {
 		t.Fatal("A1 requires a real browser-owned page")
 	}
-	if err := manager.ReleaseContext(ctx, seed); err != nil {
-		t.Fatal(err)
-	}
-	if !manager.Stats().WarmPageCached {
-		t.Fatal("seed must exercise the real warm cache")
-	}
-	page, fresh, err := manager.AcquireForWithSource(ctx, "session:handoff")
-	if err != nil || fresh || page != seed {
-		t.Fatalf("session must acquire the warm page: fresh=%t err=%v", fresh, err)
-	}
+	page := seed
 	var releases, retries atomic.Int32
 	session, err := sessions.CreateContextWithLifecycle(ctx, page, nil,
 		func(closeCtx context.Context, closingPage *hrod.Page, discard, leaseReleased bool) error {
@@ -87,9 +78,6 @@ func TestFocusedManagerHandoffDuringFatalUpgrade(t *testing.T) {
 	case <-released:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
-	}
-	if manager.Stats().WarmPageCached {
-		t.Fatal("ordinary session close must not park its page")
 	}
 	if !sessions.CloseInvalidatedAsync(session.ID()) {
 		t.Fatal("fatal upgrade must find the closing session before callback acknowledgement")
@@ -125,18 +113,18 @@ func TestFocusedManagerHandoffDuringFatalUpgrade(t *testing.T) {
 	if err := manager.ReleaseContext(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	reused, fresh, err := manager.AcquireForWithSource(ctx, "after-fatal")
-	if err != nil || fresh || reused != next {
-		t.Fatalf("new owner's warm cache must remain usable: fresh=%t err=%v", fresh, err)
+	last, fresh, err := manager.AcquireForWithSource(ctx, "after-fatal")
+	if err != nil || !fresh || last.Browser() != next.Browser() || last.Rod.TargetID == next.Rod.TargetID {
+		t.Fatalf("fresh target must reuse the same browser: fresh=%t err=%v", fresh, err)
 	}
-	if err := manager.ReleaseAndCloseContext(ctx, reused); err != nil {
+	if err := manager.ReleaseAndCloseContext(ctx, last); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// A2 binds the actual service closure with a real Manager and warm cache enabled.
+// A2 binds the actual service closure with a real Manager.
 // It does not inject the lease-return/session-commit boundary inside that closure.
-func TestFocusedServiceSessionCloseSkipsWarmCache(t *testing.T) {
+func TestFocusedServiceSessionClosesTarget(t *testing.T) {
 	for _, fatal := range []bool{false, true} {
 		name := "ordinary"
 		if fatal {
@@ -145,7 +133,7 @@ func TestFocusedServiceSessionCloseSkipsWarmCache(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			profileDir := t.TempDir()
 			manager := browser.NewManager(newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir),
-				browser.WithWarmPageTTL(time.Minute), browser.WithIdleTimeout(time.Minute))
+				browser.WithIdleTimeout(time.Minute))
 			sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 			service := &XiaohongshuService{browserManager: manager, browseSessions: sessions}
 			t.Cleanup(func() {
@@ -179,9 +167,6 @@ func TestFocusedServiceSessionCloseSkipsWarmCache(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
-			}
-			if manager.Stats().WarmPageCached {
-				t.Fatal("service session page entered the warm cache")
 			}
 			if _, err := page.Context(ctx).Eval("() => 42"); err == nil {
 				t.Fatal("service session target survived successful close")
@@ -398,8 +383,8 @@ func TestFocusedNonForcedCreateBusyDoesNotClean(t *testing.T) {
 	defer cancel()
 	client := &focusedBusyReuseClient{
 		sessionCleanupPageClient: &sessionCleanupPageClient{events: make(chan *cdp.Event)},
-		entered:                 make(chan struct{}, 1),
-		resume:                  make(chan struct{}),
+		entered:                  make(chan struct{}, 1),
+		resume:                   make(chan struct{}),
 	}
 	controller := rod.New().Context(ctx).NoDefaultDevice().ControlURL("").Client(client)
 	if err := controller.Connect(); err != nil {

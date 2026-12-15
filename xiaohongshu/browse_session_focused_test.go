@@ -3,6 +3,7 @@ package xiaohongshu
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -349,5 +350,34 @@ func TestFeedCursorFinalRefreshErrorDoesNotConsumePosition(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestResponseGuidanceMatchesSerializedFullGuidance(t *testing.T) {
+	results, n := replaceSessionResults([]Feed{{ID: "seen"}, {ID: "seen"}, {}, {ID: "unseen"}})
+	for _, variant := range []struct {
+		name string
+		s    *BrowseSession
+	}{
+		{"empty", &BrowseSession{}},
+		{"first unseen missing ID", &BrowseSession{results: results, nextResultIndex: n, seenNotes: map[string]bool{"seen": true}}},
+		{"all seen", &BrowseSession{results: map[string]Feed{"0": {ID: "a"}, "1": {ID: "b"}}, nextResultIndex: 2, seenNotes: map[string]bool{"a": true, "b": true}}},
+		{"open note", &BrowseSession{results: results, nextResultIndex: n, opened: true, read: true}},
+		{"notifications", &BrowseSession{notification: browseNotificationState{
+			active: true,
+			items:  []NotificationItem{{NotificationRef: "ignored"}, {NotificationRef: "first", Actionable: true}, {NotificationRef: "second", Actionable: true}},
+		}}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			for _, exclude := range []string{"", "open_note", "reply_notification", "get_note_detail"} {
+				for _, cont := range []*NextStep{nil, {Tool: "next_page", Args: map[string]any{"cursor": "continuation"}}} {
+					full := variant.s.Guidance(exclude, cont)
+					got := variant.s.ResponseGuidance(exclude, cont)
+					if !reflect.DeepEqual(got.AvailableTools, full.AvailableTools) || !reflect.DeepEqual(got.NextStep, full.NextStep) {
+						t.Fatalf("changed wire metadata: want %+v, got %+v", full, got)
+					}
+				}
+			}
+		})
 	}
 }

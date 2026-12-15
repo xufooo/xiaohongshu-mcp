@@ -26,20 +26,7 @@ const (
 	// at the existing two-minute cold-start scale, independently of lock waiting.
 	// A shorter request deadline or cancellation always wins.
 	pageCreateTimeout = 120 * time.Second
-
-	// defaultWarmPageTTL 是热页面保留时长。保留页面能省掉「新建 page」和
-	// 「连续两次调用指向同一 URL 时的重复整页加载」（例如 check_login_status → start_page）。
-	// 但实测一个已加载小红书 SPA 的页面 PSS ≈ +500MB（桌面口径），
-	// 在 1GB 的 Pi 上不能常驻，所以只保留一个很短的时间窗。
-	defaultWarmPageTTL = 30 * time.Second
 )
-
-// WithWarmPageTTL 设置热页面保留时长，<=0 表示每次 Release 立即关闭页面。
-func WithWarmPageTTL(ttl time.Duration) ManagerOption {
-	return func(m *Manager) {
-		m.warmPageTTL = ttl
-	}
-}
 
 // BusyError reports that the single browser is currently owned by another operation.
 type BusyError struct {
@@ -105,15 +92,7 @@ type Manager struct {
 	idleTimer   *time.Timer
 	idleVersion uint64
 
-	// 运行时计数：用于在树莓派上量化"复用/新建页面"是否真的生效。
-	pagesCreated   int64
-	warmPageReused int64
-
-	warmPage      *hrod.Page
-	warmPageAt    time.Time
-	warmPageTimer *time.Timer
-	warmPageTTL   time.Duration
-
+	pagesCreated     atomic.Int64
 	sessionIdleGrace time.Duration
 }
 
@@ -167,7 +146,6 @@ func NewManager(factory BrowserFactory, options ...ManagerOption) *Manager {
 		token:            make(chan struct{}, 1),
 		idleTimeout:      5 * time.Minute,
 		sessionIdleGrace: time.Minute,
-		warmPageTTL:      defaultWarmPageTTL,
 	}
 	for _, option := range options {
 		option(m)
@@ -183,38 +161,28 @@ func (m *Manager) Acquire(ctx context.Context) (*hrod.Page, error) {
 
 // AcquireFor 获取独占页面并记录当前拥有者。
 func (m *Manager) AcquireFor(ctx context.Context, owner string) (*hrod.Page, error) {
-	page, _, err := m.acquireFor(ctx, owner)
-	return page, err
-}
-
-// AcquireForWithSource additionally reports whether a new page was created.
-func (m *Manager) AcquireForWithSource(ctx context.Context, owner string) (*hrod.Page, bool, error) {
-	return m.acquireFor(ctx, owner)
-}
-
-func (m *Manager) acquireFor(ctx context.Context, owner string) (*hrod.Page, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
 		b, err := m.getBrowser(ctx)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if err := m.lockForOwner(ctx, owner); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
 			m.releaseToken()
-			return nil, false, errors.New("browser manager is closing")
+			return nil, errors.New("browser manager is closing")
 		}
 		if err := m.cleanupErrorLocked(); err != nil {
 			m.mu.Unlock()
 			m.releaseToken()
-			return nil, false, err
+			return nil, err
 		}
 		if m.browser != b {
 			m.mu.Unlock()
@@ -228,219 +196,49 @@ func (m *Manager) acquireFor(ctx context.Context, owner string) (*hrod.Page, boo
 			if ctx.Err() != nil {
 				m.scheduleIdleCloseAfter(idleTimeout)
 				m.releaseToken()
-				return nil, false, ctx.Err()
+				return nil, ctx.Err()
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				// A bounded health probe cannot prove a slow browser is dead.
 				m.scheduleIdleCloseAfter(idleTimeout)
 				m.releaseToken()
-				return nil, false, err
+				return nil, err
 			}
 			if closeErr := m.discardBrowser(ctx, b); closeErr != nil {
 				m.releaseToken()
-				return nil, false, errors.Join(err, closeErr)
+				return nil, errors.Join(err, closeErr)
 			}
 			m.releaseToken()
 			continue
 		}
 
-		page, err := m.takeWarmPage(ctx, b)
-		if err != nil {
-			m.scheduleIdleCloseAfter(idleTimeout)
-			m.releaseToken()
-			return nil, false, err
-		}
-		if page != nil {
-			atomic.AddInt64(&m.warmPageReused, 1)
-			return page, false, nil
-		}
-		atomic.AddInt64(&m.pagesCreated, 1)
-		page, err = newPage(ctx, b)
+		page, err := newPage(ctx, b)
 		if err != nil {
 			cleanupErr := m.discardBrowser(ctx, b)
 			m.releaseToken()
-			return nil, false, errors.Join(err, cleanupErr)
+			return nil, errors.Join(err, cleanupErr)
 		}
-		return page, true, nil
+		m.pagesCreated.Add(1)
+		return page, nil
 	}
 }
 
-// BrowserStats 是浏览器层的运行时计数，供 get_page_state 与日志量化优化效果。
+// AcquireForWithSource reports a fresh page on every successful acquisition.
+func (m *Manager) AcquireForWithSource(ctx context.Context, owner string) (*hrod.Page, bool, error) {
+	page, err := m.AcquireFor(ctx, owner)
+	return page, err == nil, err
+}
+
+// BrowserStats reports successful page creation and the configured browser idle timeout.
 type BrowserStats struct {
 	PagesCreated    int64 `json:"pages_created"`
-	WarmPageReused  int64 `json:"warm_page_reused"`
-	WarmPageCached  bool  `json:"warm_page_cached"`
+	WarmPageReused  int64 `json:"warm_page_reused"` // legacy, always zero
+	WarmPageCached  bool  `json:"warm_page_cached"` // legacy, always false
 	IdleTimeoutSecs int64 `json:"idle_timeout_seconds"`
 }
 
-// Stats 返回当前计数（读快照，不加锁）。
 func (m *Manager) Stats() BrowserStats {
-	m.mu.Lock()
-	cached := m.warmPage != nil
-	idle := m.idleTimeout
-	m.mu.Unlock()
-	return BrowserStats{
-		PagesCreated:    atomic.LoadInt64(&m.pagesCreated),
-		WarmPageReused:  atomic.LoadInt64(&m.warmPageReused),
-		WarmPageCached:  cached,
-		IdleTimeoutSecs: int64(idle.Seconds()),
-	}
-}
-
-// Only a successful browser-level target listing can establish this condition.
-// Transport, timeout and renderer errors never imply that a target is absent.
-var errWarmTargetAbsent = errors.New("warm target confirmed absent")
-
-// takeWarmPage 取出可复用的热页面；取不到（无缓存/已过期/不可用）返回 nil。
-func (m *Manager) takeWarmPage(ctx context.Context, b *hrod.Browser) (*hrod.Page, error) {
-	m.mu.Lock()
-	page, parkedAt, ttl := m.warmPage, m.warmPageAt, m.warmPageTTL
-	m.warmPage, m.warmPageAt = nil, time.Time{}
-	var pending *pendingPage
-	if page != nil {
-		pending = m.retainResetPageLocked(page, b)
-	}
-	if m.warmPageTimer != nil {
-		m.warmPageTimer.Stop()
-		m.warmPageTimer = nil
-	}
-	m.mu.Unlock()
-	if page == nil {
-		return nil, nil
-	}
-	probeCtx, cancelProbe := context.WithTimeout(ctx, browserHealthTimeout)
-	reusable, probeErr := probeWarmPage(probeCtx, page, b, parkedAt, time.Now(), ttl)
-	cancelProbe()
-	if errors.Is(probeErr, errWarmTargetAbsent) {
-		// There is no target left to close. Retire cleanup ownership and its
-		// watcher, but keep the acquisition token for normal newPage below.
-		m.mu.Lock()
-		m.removeResetPageRecordLocked(pending)
-		m.mu.Unlock()
-		return nil, ctx.Err()
-	}
-	if probeErr != nil || ctx.Err() != nil {
-		// Restore the same cache entry and its original expiry; a failed query
-		// must not silently close the target or fall through to newPage.
-		m.mu.Lock()
-		if !m.closed && !m.resetting && m.browser == b && m.warmPage == nil {
-			m.removeResetPageRecordLocked(pending)
-			m.warmPage, m.warmPageAt = page, parkedAt
-			m.warmPageTimer = time.AfterFunc(time.Until(parkedAt.Add(ttl)), func() { m.expireWarmPage(page, b) })
-		}
-		m.mu.Unlock()
-		return nil, errors.Join(probeErr, ctx.Err())
-	}
-	if !reusable || ctx.Err() != nil {
-		err := m.closePendingPageRecord(ctx, pending)
-		if err != nil {
-			return nil, fmt.Errorf("close unusable warm page: %w", err)
-		}
-		return nil, ctx.Err()
-	}
-	m.mu.Lock()
-	m.removeResetPageRecordLocked(pending)
-	m.mu.Unlock()
-	logrus.Debug("reuse warm page")
-	return page, nil
-}
-
-// warmPageReusable 判断缓存的热页面是否还能复用：未过期、属于当前浏览器实例、CDP 仍然可用。
-func warmPageReusable(ctx context.Context, page *hrod.Page, b *hrod.Browser, parkedAt, now time.Time, ttl time.Duration) bool {
-	reusable, err := probeWarmPage(ctx, page, b, parkedAt, now, ttl)
-	return reusable && err == nil
-}
-
-func probeWarmPage(ctx context.Context, page *hrod.Page, b *hrod.Browser, parkedAt, now time.Time, ttl time.Duration) (bool, error) {
-	if page == nil || ttl <= 0 {
-		return false, nil
-	}
-	if now.Sub(parkedAt) > ttl {
-		return false, nil
-	}
-	if b != nil && page.Browser() != b {
-		return false, nil
-	}
-	if page.Rod == nil || page.Rod.Browser() == nil {
-		return false, nil
-	}
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if page.Rod.GetContext().Err() != nil {
-		return false, nil
-	}
-	// Query the browser target list with the probe context. A successful list
-	// excluding this ID is authoritative absence, without parsing error strings.
-	closed, err := pageTargetClosed(ctx, page)
-	if err != nil || ctx.Err() != nil {
-		return false, errors.Join(err, ctx.Err())
-	}
-	if closed {
-		return false, errWarmTargetAbsent
-	}
-	return page.Rod.GetContext().Err() == nil, nil
-}
-
-// parkWarmPage 把页面放进热页面缓存，到期自动关闭。返回 false 表示调用方应直接关闭它。
-func (m *Manager) parkWarmPage(page *hrod.Page) bool {
-	pageBrowser := page.Browser()
-	m.mu.Lock()
-	if m.closed || m.resetting || m.warmPageTTL <= 0 {
-		m.mu.Unlock()
-		return false
-	}
-	previous := m.warmPage
-	var previousPending *pendingPage
-	if previous != nil {
-		previousPending = m.retainResetPageLocked(previous, previous.Browser())
-	}
-	if m.warmPageTimer != nil {
-		m.warmPageTimer.Stop()
-	}
-	ttl := m.warmPageTTL
-	m.warmPage = page
-	m.warmPageAt = time.Now()
-	m.warmPageTimer = time.AfterFunc(ttl, func() { m.expireWarmPage(page, pageBrowser) })
-	m.mu.Unlock()
-
-	if previous != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), pageCloseTimeout)
-		err := m.closePendingPageRecord(ctx, previousPending)
-		cancel()
-		if err != nil {
-			logrus.WithError(err).Debug("close replaced warm page")
-		}
-	}
-	return true
-}
-
-func (m *Manager) expireWarmPage(page *hrod.Page, browser *hrod.Browser) {
-	m.mu.Lock()
-	if m.warmPage != page {
-		m.mu.Unlock()
-		return
-	}
-	m.warmPage, m.warmPageAt, m.warmPageTimer = nil, time.Time{}, nil
-	pending := m.retainResetPageLocked(page, browser)
-	m.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), pageCloseTimeout)
-	err := m.closePendingPageRecord(ctx, pending)
-	cancel()
-	if err != nil {
-		logrus.WithError(err).Debug("warm page cleanup pending")
-	}
-}
-
-// clearWarmPageLocked 丢弃热页面缓存并返回需要关闭的页面，调用方持锁。
-func (m *Manager) clearWarmPageLocked() *hrod.Page {
-	page := m.warmPage
-	m.warmPage, m.warmPageAt = nil, time.Time{}
-	if m.warmPageTimer != nil {
-		m.warmPageTimer.Stop()
-		m.warmPageTimer = nil
-	}
-	return page
+	return BrowserStats{PagesCreated: m.pagesCreated.Load(), IdleTimeoutSecs: int64(m.idleTimeout.Seconds())}
 }
 
 func (m *Manager) retainResetPageLocked(page *hrod.Page, browser *hrod.Browser) *pendingPage {
@@ -773,7 +571,7 @@ func (m *Manager) browserResetErrorLocked() error {
 	return err
 }
 
-// Detach 归还独占权但保留页面句柄：页面既不关闭也不进入热页面缓存，
+// Detach 归还独占权但保留页面句柄，
 // 调用方继续独占使用，用完自行关闭。
 //
 // 用于「待扫码会话」这类需要在页内持续轮询、但又不该占着浏览器独占权
@@ -803,8 +601,7 @@ func (m *Manager) UpdateOwner(owner string) {
 	m.mu.Unlock()
 }
 
-// Release 归还独占权，浏览器保持常驻。
-// 页面进入热页面缓存（到期自动关闭），取不到缓存的下一次 Acquire 会新建页面。
+// Release 关闭操作页面并归还独占权，浏览器按空闲超时复用。
 func (m *Manager) Release(page *hrod.Page) {
 	if err := m.ReleaseContext(context.Background(), page); err != nil {
 		logrus.WithError(err).Warn("browser release failed")
@@ -812,14 +609,10 @@ func (m *Manager) Release(page *hrod.Page) {
 }
 
 func (m *Manager) ReleaseContext(ctx context.Context, page *hrod.Page) error {
-	if page != nil && m.parkWarmPage(page) {
-		page = nil
-	}
 	return m.ReleaseAndCloseContext(ctx, page)
 }
 
 // ReleaseAndClose 关闭独占页面并归还浏览器独占权。
-// 与 Release 不同，它不会把已关闭页面放入热页面缓存。
 func (m *Manager) ReleaseAndClose(page *hrod.Page) error {
 	return m.ReleaseAndCloseContext(context.Background(), page)
 }
@@ -849,13 +642,6 @@ func (m *Manager) ClosePageContext(ctx context.Context, page *hrod.Page) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// A session close can be upgraded to discard after Release parked this page.
-	// Remove it before target cleanup so later Acquire cannot reuse the cache entry.
-	m.mu.Lock()
-	if m.warmPage == page {
-		m.clearWarmPageLocked()
-	}
-	m.mu.Unlock()
 	return m.closePendingPage(ctx, page, page.Browser())
 }
 
@@ -908,9 +694,6 @@ func (m *Manager) Reset(ctx context.Context) error {
 	m.resetOp = operation
 	m.resetErr = nil
 	m.cancelIdleCloseLocked()
-	if page := m.clearWarmPageLocked(); page != nil {
-		m.retainResetPageLocked(page, m.browser)
-	}
 	if m.starting != nil {
 		m.starting.err = errors.New("browser startup reset")
 		m.starting.cancel()
@@ -978,7 +761,6 @@ func (m *Manager) finishReset(ctx context.Context, operation *resetOperation) {
 						if m.browser == b {
 							m.browser = nil
 						}
-						m.clearWarmPageLocked()
 						m.retireBrowserCleanupLocked(b, browserRecord)
 					}
 				} else if m.browserCleanups[b] == browserRecord {
@@ -1016,7 +798,7 @@ func (m *Manager) finishReset(ctx context.Context, operation *resetOperation) {
 			}
 			m.mu.Unlock()
 			if retained {
-				resetErr = errors.Join(resetErr, fmt.Errorf("close warm page during browser reset: %w", err))
+				resetErr = errors.Join(resetErr, fmt.Errorf("close pending page during browser reset: %w", err))
 			}
 		}
 		if resetErr == nil && ctx.Err() != nil {
@@ -1062,7 +844,6 @@ func (m *Manager) cleanupErrorLocked() error {
 		}
 		if m.browser == pending {
 			m.browser = nil
-			m.clearWarmPageLocked()
 			m.cancelIdleCloseLocked()
 		}
 		m.retireBrowserCleanupLocked(pending, record)
@@ -1189,6 +970,11 @@ func (m *Manager) startBrowser(started *browserStartup) {
 		b = nil
 	}
 	m.browser = b
+	// Startup may finish after the last caller has canceled. Arm reclamation
+	// before publishing success; acquiring the lease cancels it normally.
+	if !m.resetting {
+		m.scheduleIdleCloseLocked(m.idleTimeout)
+	}
 	m.startErr = err
 	started.err = err
 	if started.timer != nil {
@@ -1236,9 +1022,6 @@ func (m *Manager) discardBrowser(ctx context.Context, target *hrod.Browser) erro
 	current := m.browser == target
 	record := m.browserCleanupRecordLocked(target)
 	if current {
-		if page := m.clearWarmPageLocked(); page != nil {
-			m.retainResetPageLocked(page, target)
-		}
 		m.cancelIdleCloseLocked()
 	}
 	m.mu.Unlock()
@@ -1285,6 +1068,10 @@ func (m *Manager) failStartup(started *browserStartup) {
 func (m *Manager) scheduleIdleCloseAfter(delay time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.scheduleIdleCloseLocked(delay)
+}
+
+func (m *Manager) scheduleIdleCloseLocked(delay time.Duration) {
 	if m.closed || m.browser == nil || delay <= 0 {
 		return
 	}
@@ -1308,14 +1095,10 @@ func (m *Manager) closeIfIdle(version uint64) {
 	}
 	b := m.browser
 	browserRecord := m.browserCleanupRecordLocked(b)
-	if page := m.clearWarmPageLocked(); page != nil {
-		m.retainResetPageLocked(page, m.browser)
-	}
 	m.idleTimer = nil
 	m.idleVersion++
 	m.mu.Unlock()
-	logrus.Infof("browser idle close: pages_created=%d warm_page_reused=%d",
-		atomic.LoadInt64(&m.pagesCreated), atomic.LoadInt64(&m.warmPageReused))
+	logrus.Infof("browser idle close: pages_created=%d", m.pagesCreated.Load())
 
 	if b != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -763,9 +763,7 @@ Basic configuration template:
 
 After successful connection, you can use the following MCP tools:
 
-Ship calibration together with `scripts/pi-calibration-reviewed-324b84fd.py`; protocol validation, listener ownership and child supervision do not depend on local untracked helpers or external fixtures. Self-contained contract tests are in `scripts/pi-calibration-reviewed-324b84fd_test.py`. Source review does not establish Raspberry Pi runtime acceptance.
-
-Calibration (`scripts/pi-calibrate.sh`) launches with the supported `-port 127.0.0.1:PORT` listen address (default `PORT=18160`), matching `http://127.0.0.1:18160/mcp`. A custom numeric loopback `MCP_URL` selects the exact launched bind address; launched mode supports HTTP only. `--accept-existing` requires an explicit numeric loopback `MCP_URL` and matching `PORT`, in the same network namespace, with a covering listener owned by the service MainPID. For an IPv6 wildcard listener, use `MCP_URL=http://[::1]:18160/mcp PORT=18160`; IPv4 coverage cannot be inferred from an IPv6 wildcard. Proxies and remote endpoints are unsupported.
+For a Pi 3B smoke test, run `PORT=18160 ./scripts/pi-calibrate.sh /path/to/xiaohongshu-mcp` (requires curl and jq). This starts the supplied binary in a temporary directory and checks HTTP health and MCP initialization over loopback. It launches no browser and calls no MCP tools or website. It does not establish device performance. The upstream Compose image documented here is not built from this branch.
 
 - `check_login_status` - Check RedNote login status (no parameters)
 - `get_login_qrcode` - Get login QR code, returns Base64 image and timeout (no parameters)

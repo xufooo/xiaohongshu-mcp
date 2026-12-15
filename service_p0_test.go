@@ -278,6 +278,9 @@ func newServiceBrowserFactoryFixture(t *testing.T, refreshStarted, refreshReleas
 	var capturesMu sync.Mutex
 	var captures []*profileProcessCapture
 	t.Cleanup(func() {
+		if runtime.GOOS != "linux" {
+			return // PID/starttime verification uses Linux /proc.
+		}
 		capturesMu.Lock()
 		activeCaptures := append([]*profileProcessCapture(nil), captures...)
 		for _, capture := range activeCaptures {
@@ -403,6 +406,13 @@ func newServiceBrowserFactoryFixture(t *testing.T, refreshStarted, refreshReleas
 			headless_browser.WithExtraArgs([]string{"--ignore-certificate-errors"}),
 		}
 		options = append(options, headless_browser.WithUserDataDir(profileDir))
+		if runtime.GOOS != "linux" {
+			b, err := headless_browser.New(ctx, options...)
+			if b == nil {
+				return nil, err
+			}
+			return hrod.NewBrowser(b, humanize.Config{}), err
+		}
 		capture := &profileProcessCapture{stop: make(chan struct{}), done: make(chan struct{}), ready: make(chan error, 1)}
 		capturesMu.Lock()
 		captures = append(captures, capture)
@@ -1141,8 +1151,8 @@ func TestUnconfirmedReuseRetainsCandidateAndAdvertisesNondestructiveRetry(t *tes
 		t.Run(mode, func(t *testing.T) {
 			client := &unconfirmedReuseCDPClient{
 				sessionCleanupPageClient: sessionCleanupPageClient{events: make(chan *cdp.Event)},
-				readyState:              "loading",
-				timeout:                 mode == "probe budget",
+				readyState:               "loading",
+				timeout:                  mode == "probe budget",
 			}
 			browserCtx, cancelBrowser := context.WithCancel(context.Background())
 			defer cancelBrowser()
@@ -1747,7 +1757,7 @@ func TestRegisterReadyBrowseSessionCreatesReadySession(t *testing.T) {
 func TestOldTargetCleanupFailurePreservesNewOwnerPage(t *testing.T) {
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir)
-	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0))
+	manager := browser.NewManager(factory)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	t.Cleanup(func() {
@@ -1789,7 +1799,7 @@ func TestCreateBrowseSessionCloseAllDuringRefreshDoesNotCommit(t *testing.T) {
 	gate := newServiceInitialRefreshGate()
 	profileDir := t.TempDir()
 	factory := newServiceInitialRefreshBrowserFactory(t, gate, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	type createResult struct {
@@ -1897,7 +1907,7 @@ func TestBrowseSessionTTLStartsAtProductionCommit(t *testing.T) {
 	const ttl = 200 * time.Millisecond
 	profileDir := t.TempDir()
 	factory := newServiceInitialRefreshBrowserFactory(t, gate, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(ttl)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	type createResult struct {
@@ -2032,7 +2042,7 @@ func TestCreateBrowseSessionCommitPublishesAndTransfersOwner(t *testing.T) {
 	defer releaseRefresh()
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, refreshStarted, refreshRelease, nil, nil, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	type createResult struct {
@@ -2160,7 +2170,7 @@ func TestCloseBrowseSessionSerializesWithProductionForceRecreate(t *testing.T) {
 	defer releaseRefresh()
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, refreshStarted, refreshRelease, nil, nil, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	type createResult struct {
@@ -2466,7 +2476,7 @@ func TestFatalCleanupInvalidatesDuringProductionSessionReuse(t *testing.T) {
 	defer releaseReuse()
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, nil, nil, reuseStarted, reuseRelease, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	var trackedProcesses []isolatedProcessIdentity
@@ -2878,7 +2888,7 @@ func TestServiceCloseCancelsProductionBrowseSessionCreation(t *testing.T) {
 	defer releaseRefresh()
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, refreshStarted, refreshRelease, nil, nil, profileDir)
-	browserManager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	browserManager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: browserManager, browseSessions: sessions}
 	t.Cleanup(func() {
@@ -3466,7 +3476,7 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 
 func TestReleaseFailedLoginPageClosesBrowserOnce(t *testing.T) {
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, t.TempDir())
-	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0))
+	manager := browser.NewManager(factory)
 	t.Cleanup(func() {
 		if err := runFixtureCloseWithWatchdog(25*time.Second, 2*time.Second, manager.Close); err != nil {
 			t.Error(err)
@@ -3509,7 +3519,7 @@ func TestReleaseFailedLoginPageClosesBrowserOnce(t *testing.T) {
 func TestProductionOwnedPageCloseFailureRetriesWithoutReleasingProbeLease(t *testing.T) {
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir)
-	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	manager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: manager, browseSessions: sessions}
 	t.Cleanup(func() {
@@ -3732,7 +3742,7 @@ func TestProductionOwnedPageCloseFailureRetriesWithoutReleasingProbeLease(t *tes
 func TestProductionSessionConcurrentCloseReturnsBrowserLeaseOnce(t *testing.T) {
 	profileDir := t.TempDir()
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir)
-	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	manager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: manager, browseSessions: sessions}
 	type acquireResult struct {
@@ -4168,13 +4178,12 @@ func browserManagerPendingLifecycle(manager *browser.Manager) string {
 	resetting := state.FieldByName("resetting")
 	startup := state.FieldByName("starting")
 	liveBrowser := state.FieldByName("browser")
-	warmPage := state.FieldByName("warmPage")
-	if !resetPages.IsValid() || !pendingBrowsers.IsValid() || !resetOperation.IsValid() || !resetErr.IsValid() || !resetErrByBrowser.IsValid() || !browserCleanups.IsValid() || !resetting.IsValid() || !startup.IsValid() || !liveBrowser.IsValid() || !warmPage.IsValid() {
+	if !resetPages.IsValid() || !pendingBrowsers.IsValid() || !resetOperation.IsValid() || !resetErr.IsValid() || !resetErrByBrowser.IsValid() || !browserCleanups.IsValid() || !resetting.IsValid() || !startup.IsValid() || !liveBrowser.IsValid() {
 		return "manager lifecycle fields unavailable"
 	}
-	if resetPages.Len() != 0 || pendingBrowsers.Len() != 0 || resetErrByBrowser.Len() != 0 || browserCleanups.Len() != 0 || !resetOperation.IsNil() || !resetErr.IsNil() || resetting.Bool() || !startup.IsNil() || !liveBrowser.IsNil() || !warmPage.IsNil() {
-		return fmt.Sprintf("reset_pages=%d pending_browsers=%d reset_browser_errors=%d browser_cleanups=%d reset_operation=%t reset_error=%t resetting=%t startup=%t browser=%t warm_page=%t",
-			resetPages.Len(), pendingBrowsers.Len(), resetErrByBrowser.Len(), browserCleanups.Len(), !resetOperation.IsNil(), !resetErr.IsNil(), resetting.Bool(), !startup.IsNil(), !liveBrowser.IsNil(), !warmPage.IsNil())
+	if resetPages.Len() != 0 || pendingBrowsers.Len() != 0 || resetErrByBrowser.Len() != 0 || browserCleanups.Len() != 0 || !resetOperation.IsNil() || !resetErr.IsNil() || resetting.Bool() || !startup.IsNil() || !liveBrowser.IsNil() {
+		return fmt.Sprintf("reset_pages=%d pending_browsers=%d reset_browser_errors=%d browser_cleanups=%d reset_operation=%t reset_error=%t resetting=%t startup=%t browser=%t",
+			resetPages.Len(), pendingBrowsers.Len(), resetErrByBrowser.Len(), browserCleanups.Len(), !resetOperation.IsNil(), !resetErr.IsNil(), resetting.Bool(), !startup.IsNil(), !liveBrowser.IsNil())
 	}
 	return ""
 }
@@ -4182,7 +4191,7 @@ func browserManagerPendingLifecycle(manager *browser.Manager) string {
 func TestFatalCleanupStopsIsolatedChromeProcess(t *testing.T) {
 	profileDir := t.TempDir()
 	factory := newIsolatedProcessBrowserFactory(t, profileDir)
-	manager := browser.NewManager(factory, browser.WithWarmPageTTL(0), browser.WithIdleTimeout(time.Minute))
+	manager := browser.NewManager(factory, browser.WithIdleTimeout(time.Minute))
 	sessions := xiaohongshu.NewBrowseSessionManager(time.Minute)
 	service := &XiaohongshuService{browserManager: manager, browseSessions: sessions}
 	var trackedProcesses []isolatedProcessIdentity
@@ -4896,182 +4905,36 @@ func TestGetFeedDetailCommentsBatchSessionProductionCommitBoundary(t *testing.T)
 	}
 }
 
-func TestGetFeedDetailCommentsBatchStandaloneProductionCommitBoundary(t *testing.T) {
-	for _, failRecord := range []bool{false, true} {
-		name := "successful batch commits and replays"
-		if failRecord {
-			name = "state recording failure preserves input cursor"
+func TestGetFeedDetailCommentsBatchStandaloneWithoutPageContextPreservesCursor(t *testing.T) {
+	profileDir := t.TempDir()
+	manager := browser.NewManager(newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir))
+	t.Cleanup(func() {
+		if err := runFixtureCloseWithWatchdog(15*time.Second, 2*time.Second, manager.Close); err != nil {
+			t.Errorf("standalone fixture cleanup: %v", err)
 		}
-		t.Run(name, func(t *testing.T) {
-			profileDir := t.TempDir()
-			factory := newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir)
-			manager := browser.NewManager(factory, browser.WithWarmPageTTL(time.Minute), browser.WithIdleTimeout(time.Minute))
-			var activeCancel context.CancelFunc
-			var activeDone <-chan struct{}
-			t.Cleanup(func() {
-				var processes []isolatedProcessIdentity
-				if runtime.GOOS == "linux" {
-					var err error
-					processes, err = isolatedBrowserProcessesForProfile(profileDir)
-					if err != nil {
-						t.Errorf("standalone fixture cleanup 前扩展 browser 进程集合失败: %v", err)
-					}
-				}
-				if activeCancel != nil {
-					activeCancel()
-				}
-				if err := runFixtureCloseWithWatchdog(10*time.Second, 2*time.Second, manager.Close); err != nil {
-					t.Errorf("standalone fixture manager cleanup failed: %v", err)
-				}
-				if runtime.GOOS == "linux" {
-					late, err := isolatedBrowserProcessesForProfile(profileDir)
-					if err != nil {
-						t.Errorf("standalone fixture cleanup 后扩展 browser 进程集合失败: %v", err)
-					} else {
-						processes = mergeIsolatedProcessIdentities(processes, late)
-					}
-					if err := killTrackedIsolatedBrowserProcesses(processes); err != nil {
-						t.Errorf("standalone fixture 已跟踪 browser 清理失败: %v", err)
-					}
-					if err := killIsolatedBrowserProcesses(profileDir); err != nil {
-						t.Errorf("standalone fixture browser 清理失败: %v", err)
-					}
-				}
-				if activeDone != nil {
-					select {
-					case <-activeDone:
-					case <-time.After(5 * time.Second):
-						t.Errorf("standalone fixture operation remained blocked after cleanup")
-					}
-				}
-			})
-			runOperation := func(name string, operation func(context.Context) error) error {
-				opCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				result := make(chan error, 1)
-				finished := make(chan struct{})
-				activeCancel = cancel
-				activeDone = finished
-				go func() {
-					defer close(finished)
-					result <- operation(opCtx)
-				}()
-				select {
-				case err := <-result:
-					cancel()
-					activeCancel = nil
-					return err
-				case <-time.After(20 * time.Second):
-					cancel()
-					return fmt.Errorf("%s operation exceeded watchdog", name)
-				}
-			}
-			var page *hrod.Page
-			if err := runOperation("AcquireFor", func(ctx context.Context) error {
-				var err error
-				page, err = manager.AcquireFor(ctx, "fixture")
-				return err
-			}); err != nil {
-				t.Fatalf("获取 fixture page: %v", err)
-			}
-			if err := runOperation("Navigate", func(ctx context.Context) error {
-				return page.Rod.Context(ctx).Navigate("https://www.xiaohongshu.com/search_result?keyword=fixture")
-			}); err != nil {
-				t.Fatalf("导航搜索结果 fixture: %v", err)
-			}
-			if err := runOperation("WaitLoad", func(ctx context.Context) error {
-				return page.Rod.Context(ctx).WaitLoad()
-			}); err != nil {
-				t.Fatalf("等待搜索结果 fixture: %v", err)
-			}
-			manager.Release(page)
-			if stats := manager.Stats(); !stats.WarmPageCached || stats.PagesCreated != 1 || stats.WarmPageReused != 0 {
-				t.Fatalf("搜索结果页必须保留在真实 warm cache: %+v", stats)
-			}
-			root := t.TempDir()
-			state, err := xiaohongshu.NewActionStateStore(root, serviceCommentStateKey)
-			if err != nil {
-				t.Fatalf("创建状态存储: %v", err)
-			}
-			service := &XiaohongshuService{
-				browserManager:   manager,
-				actionState:      state,
-				commentCursorTTL: time.Minute,
-				cursorGuardMap:   make(map[string]*cursorGuardEntry),
-			}
-			stateBefore, err := state.Load()
-			if err != nil {
-				t.Fatalf("初始化状态读取失败: %v", err)
-			}
-			config := xiaohongshu.DefaultCommentLoadConfig()
-			const maxItems = 2
-			scope := serviceCommentScope("standalone", "", maxItems, "token", config)
-			inputCursor := &xiaohongshu.CommentCursor{FeedID: serviceCommentFeedID, ReturnedIDs: []string{"already-returned", "already-returned", "idx_legacy", ""}}
-			wantInputCursor := *inputCursor
-			wantInputCursor.ReturnedIDs = append([]string(nil), inputCursor.ReturnedIDs...)
-			service.setCommentCursor("input", inputCursor, scope)
-			if failRecord {
-				blockServiceCommentStateWrite(t, root)
-			}
-
-			var result *FeedDetailResponse
-			var callErr error
-			if err := runOperation("GetFeedDetailCommentsBatch", func(ctx context.Context) error {
-				result, callErr = service.GetFeedDetailCommentsBatch(ctx, serviceCommentFeedID, "token", "input", maxItems, config)
-				return nil
-			}); err != nil {
-				t.Fatalf("standalone 评论批次生产调用超过 watchdog: %v", err)
-			}
-			if stats := manager.Stats(); stats.PagesCreated != 1 || stats.WarmPageReused != 1 || !stats.WarmPageCached {
-				t.Fatalf("standalone 必须复用并归还原搜索结果页: %+v", stats)
-			}
-			if failRecord {
-				if callErr == nil || !strings.Contains(callErr.Error(), "记录评论停留状态失败") || result != nil {
-					t.Fatalf("状态记录失败应中止 standalone 成功提交: result=%+v err=%v", result, callErr)
-				}
-				entry, ok := service.commentCursors.Load("input")
-				if !ok || !reflect.DeepEqual(entry.(*commentCursorEntry).Cursor, &wantInputCursor) {
-					t.Fatalf("失败后输入 cursor 不应被消费或改写: %v", entry)
-				}
-				if _, ok := service.commentReplays.Load("input"); ok {
-					t.Fatal("失败后不应写入 replay")
-				}
-				stateAfter, err := state.Load()
-				if err != nil || !reflect.DeepEqual(stateBefore, stateAfter) {
-					t.Fatalf("落盘失败后 ActionState 不应部分更新: before=%+v after=%+v err=%v", stateBefore, stateAfter, err)
-				}
-				return
-			}
-			if callErr != nil {
-				t.Fatalf("standalone 评论批次生产调用链失败: %v", callErr)
-			}
-			if result == nil || result.FeedID != serviceCommentFeedID {
-				t.Fatalf("成功批次响应错误: %+v", result)
-			}
-			detail, ok := result.Data.(*xiaohongshu.FeedDetailResponse)
-			if !ok {
-				t.Fatalf("service payload 类型错误: %T", result.Data)
-			}
-			assertServiceCommentBatch(t, detail, maxItems)
-			if _, ok := service.commentCursors.Load("input"); ok {
-				t.Fatal("成功提交后输入 cursor 应被消费")
-			}
-			if _, ok := service.commentReplays.Load("input"); !ok {
-				t.Fatal("成功提交后应缓存 replay")
-			}
-			var replay *FeedDetailResponse
-			var replayErr error
-			if err := runOperation("GetFeedDetailCommentsBatch replay", func(ctx context.Context) error {
-				replay, replayErr = service.GetFeedDetailCommentsBatch(ctx, serviceCommentFeedID, "token", "input", maxItems, config)
-				return nil
-			}); err != nil {
-				t.Fatalf("standalone 评论批次 replay 超过 watchdog: %v", err)
-			}
-			if replayErr != nil || !reflect.DeepEqual(result, replay) {
-				t.Fatalf("成功批次 replay 应稳定返回原响应: equal=%v err=%v", reflect.DeepEqual(result, replay), replayErr)
-			}
-			if stats := manager.Stats(); stats.PagesCreated != 1 || stats.WarmPageReused != 1 || !stats.WarmPageCached {
-				t.Fatalf("standalone replay 不应重新获取页面: %+v", stats)
-			}
-		})
+	})
+	service := &XiaohongshuService{
+		browserManager:   manager,
+		commentCursorTTL: time.Minute,
+		cursorGuardMap:   make(map[string]*cursorGuardEntry),
+	}
+	config := xiaohongshu.DefaultCommentLoadConfig()
+	const maxItems = 2
+	scope := serviceCommentScope("standalone", "", maxItems, "token", config)
+	cursor := &xiaohongshu.CommentCursor{FeedID: serviceCommentFeedID, ReturnedIDs: []string{"already-returned"}}
+	want := *cursor
+	want.ReturnedIDs = append([]string(nil), cursor.ReturnedIDs...)
+	service.setCommentCursor("input", cursor, scope)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	result, err := service.GetFeedDetailCommentsBatch(ctx, serviceCommentFeedID, "token", "input", maxItems, config)
+	if result != nil || err == nil || !strings.Contains(err.Error(), "点击前查找目标卡片失败") {
+		t.Fatalf("fresh blank target must not be mistaken for an existing note list: result=%+v err=%v", result, err)
+	}
+	if entry, ok := service.commentCursors.Load("input"); !ok || !reflect.DeepEqual(entry.(*commentCursorEntry).Cursor, &want) {
+		t.Fatalf("failed operation must not consume input cursor: %v", entry)
+	}
+	if _, ok := service.commentReplays.Load("input"); ok {
+		t.Fatal("failed operation must not commit a replay")
 	}
 }

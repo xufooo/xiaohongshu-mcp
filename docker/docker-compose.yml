@@ -1,6 +1,6 @@
 services:
   xiaohongshu-mcp:
-    # Docker Hub 镜像（默认）
+    # Docker Hub 上游镜像（不是 perf/pi3-optimize 分支产物）
     image: xpzouying/xiaohongshu-mcp
     # 阿里云镜像源（国内用户推荐，拉取更快）
     # image: crpi-hocnvtkomt7w9v8t.cn-beijing.personal.cr.aliyuncs.com/xpzouying/xiaohongshu-mcp
