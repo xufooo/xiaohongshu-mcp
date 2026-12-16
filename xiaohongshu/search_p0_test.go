@@ -32,6 +32,8 @@ type searchP0CDPClient struct {
 	homeReadErr  error
 	aiProbeErr   error
 	aiProbes     int
+	targetCalls  int
+	navigateErr  error
 }
 
 func (c *searchP0CDPClient) Event() <-chan *cdp.Event {
@@ -58,7 +60,13 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 	switch method {
 	case "Target.attachToTarget":
 		return []byte(`{"sessionId":"session-1"}`), nil
+	case "Page.navigate":
+		return []byte(`{}`), c.navigateErr
 	case "Target.getTargetInfo":
+		c.targetCalls++
+		if c.navigateErr != nil {
+			return []byte(`{"targetInfo":{"targetId":"target-1","url":"about:blank"}}`), nil
+		}
 		if c.searchRoute {
 			return []byte(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/search_result?keyword=same"}}`), nil
 		}
@@ -212,6 +220,18 @@ func TestHomeCollectionDoesNotHideTerminalStateErrorBehindDOMFeeds(t *testing.T)
 		if !errors.Is(err, failure) || feeds != nil || client.collections != 1 {
 			t.Fatalf("DOM success swallowed state failure: feeds=%v err=%v", feeds, err)
 		}
+	}
+}
+
+func TestSearchReusesTargetBeforeNavigation(t *testing.T) {
+	client := &searchP0CDPClient{}
+	raw, _ := newSearchP0Element(t, client)
+	page := &hrod.Page{Rod: raw, Keyboard: raw.Keyboard}
+	client.targetCalls = 0
+	client.navigateErr = errors.New("navigation stopped")
+	_, err := NewSearchAction(page).SearchFeedsOnly(context.Background(), "next")
+	if !errors.Is(err, client.navigateErr) || client.targetCalls != 1 {
+		t.Fatalf("target calls=%d err=%v", client.targetCalls, err)
 	}
 }
 

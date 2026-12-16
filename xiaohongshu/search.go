@@ -212,12 +212,12 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 	page := s.page.Context(ctx)
 
 	// 检查当前页面是否已在该关键词搜索结果上，是则跳过搜索
-	currentSearch, err := isCurrentSearchPage(page, keyword)
+	info, err := pageTargetInfo(ctx, page)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !currentSearch {
-		if err := s.searchByUI(ctx, page, counter, keyword); err != nil {
+	if !matchesSearchURL(info.URL, keyword) {
+		if err := s.searchByUI(ctx, page, counter, keyword, info.URL); err != nil {
 			return nil, nil, err
 		}
 		humanize.Delay(ctx, humanize.AfterNavigate)
@@ -240,16 +240,11 @@ func (s *SearchAction) SearchFeedsOnly(ctx context.Context, keyword string, filt
 	return feeds, nil
 }
 
-func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword string) error {
-	// Read the URL without a renderer Eval, using this operation's context.
-	info, err := pageTargetInfo(ctx, page)
-	if err != nil {
-		return err
-	}
+func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword, pageURL string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	searchSelector, err := prepareSearchPage(func() string { return info.URL }, page.Navigate)
+	searchSelector, err := prepareSearchPage(func() string { return pageURL }, page.Navigate)
 	if err != nil {
 		return err
 	}
@@ -1510,15 +1505,15 @@ func isCurrentSearchPage(page *hrod.Page, keyword string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !isSearchResultPage(info.URL) {
-		return false, nil
+	return matchesSearchURL(info.URL, keyword), nil
+}
+
+func matchesSearchURL(pageURL, keyword string) bool {
+	if !isSearchResultPage(pageURL) {
+		return false
 	}
-	u, err := url.Parse(info.URL)
-	if err != nil {
-		return false, nil
-	}
-	q := u.Query()
-	return q.Get("keyword") == keyword, nil
+	u, err := url.Parse(pageURL)
+	return err == nil && u.Query().Get("keyword") == keyword
 }
 
 func extractSearchFeedSourcesWithRetry(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool) (searchFeedSources, error) {

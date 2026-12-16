@@ -128,9 +128,6 @@ func TestProductionTargetQueriesCancelAfterEntry(t *testing.T) {
 			_, err := NewSearchAction(s.page).SearchFeedsOnly(ctx, "cancel")
 			return err
 		}},
-		{"search_by_ui", func(ctx context.Context, s *BrowseSession) error {
-			return NewSearchAction(s.page).searchByUI(ctx, s.page.Context(ctx), &evalTimeoutCounter{}, "cancel")
-		}},
 		{"publish_success", func(ctx context.Context, s *BrowseSession) error {
 			return waitPublishSuccess(s.page.Context(ctx))
 		}},
