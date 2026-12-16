@@ -675,7 +675,7 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 	}()
 
 	loginAction := xiaohongshu.NewLogin(page)
-	isLoggedIn, err := loginAction.CheckLoginStatusOnPage(ctx, true)
+	isLoggedIn, user, err := loginAction.LoginStatusWithUser(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -684,16 +684,9 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 		IsLoggedIn: isLoggedIn,
 	}
 
-	if isLoggedIn {
-		// 用户名/ID 只是展示字段：登录判定来自侧栏入口这个 DOM。
-		// 页面状态还没水合时读不到，不能因此把整次"查登录态"变成失败。
-		user, err := loginAction.CurrentUser(ctx)
-		if err != nil {
-			logrus.Warnf("读取登录用户信息失败（不影响登录判定）: %v", err)
-		} else {
-			response.Username = user.Nickname
-			response.UserID = user.UserID
-		}
+	if isLoggedIn && user != nil {
+		response.Username = user.Nickname
+		response.UserID = user.UserID
 	}
 
 	return response, nil

@@ -7,6 +7,19 @@ import (
 	"time"
 )
 
+func TestLoginStatusProfileInSingleProbe(t *testing.T) {
+	client := &currentPageURLCDPClient{runtimeResponses: [][]byte{
+		[]byte(`{"result":{"type":"object","value":{"user":true,"profile":"{\"guest\":false,\"nickname\":\"test\"}"}}}`),
+	}}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	state, err := waitForLoginSurface(ctx, page, loginStatusOnly)
+	if err != nil || !state.User || state.Profile == nil || state.Profile.Nickname != "test" || client.runtimeCall != 1 {
+		t.Fatalf("user=%v calls=%d err=%v", state.User, client.runtimeCall, err)
+	}
+}
+
 func TestLoginSurfaceAfterProbeDeadline(t *testing.T) {
 	client := &currentPageURLCDPClient{
 		runtimeBlockUntilDone: []bool{true},
@@ -66,6 +79,20 @@ func TestLoginSurfaceWithoutFeeds(t *testing.T) {
 	state, err := waitForLoginSurface(ctx, page, loginFetchQR)
 	if err != nil || state.User || !state.Guest || state.Expired || state.Src != "#current" {
 		t.Fatalf("visible QR behind login wall: %+v, err=%v", state, err)
+	}
+	if err := navigateFixtureEval(page, `() => { document.querySelector('.login-container').remove(); window.__INITIAL_STATE__ = {user:{userInfo:{ref:{value:{guest:false,nickName:'test',user_id:' 42 '}}}}}; }`); err != nil {
+		t.Fatal(err)
+	}
+	state, err = waitForLoginSurface(ctx, page, loginStatusOnly)
+	if err != nil || !state.User || state.Profile == nil || state.Profile.Nickname != "test" || state.Profile.UserID != "42" {
+		t.Fatalf("status profile: %+v err=%v", state, err)
+	}
+	state, err = waitForLoginSurface(ctx, page, loginAwaitScan)
+	if err != nil || !state.User || state.Profile != nil {
+		t.Fatalf("scan profile: %+v err=%v", state, err)
+	}
+	if err := navigateFixtureEval(page, `() => { delete window.__INITIAL_STATE__; }`); err != nil {
+		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		html string

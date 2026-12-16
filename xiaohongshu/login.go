@@ -67,7 +67,11 @@ func (a *LoginAction) CurrentUser(ctx context.Context) (*CurrentUser, error) {
 	if res == nil {
 		return nil, errors.New("read login state returned no value")
 	}
-	state, err := parseLoginPageState(res.Value.String())
+	return currentUserFromState(res.Value.String())
+}
+
+func currentUserFromState(raw string) (*CurrentUser, error) {
+	state, err := parseLoginPageState(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -82,11 +86,16 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 }
 
 func (a *LoginAction) CheckLoginStatusOnPage(ctx context.Context, newPage bool) (bool, error) {
+	loggedIn, _, err := a.LoginStatusWithUser(ctx, newPage)
+	return loggedIn, err
+}
+
+func (a *LoginAction) LoginStatusWithUser(ctx context.Context, newPage bool) (bool, *CurrentUser, error) {
 	if err := a.prepareLoginPage(ctx, newPage); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	state, err := waitForLoginSurface(ctx, a.page, loginStatusOnly)
-	return state.User, err
+	return state.User, state.Profile, err
 }
 
 func (a *LoginAction) prepareLoginPage(ctx context.Context, newPage bool) error {
@@ -112,7 +121,8 @@ func (a *LoginAction) prepareLoginPage(ctx context.Context, newPage bool) error 
 
 type loginSurface struct {
 	User, Guest, Expired bool
-	Src                 string
+	Src                  string
+	Profile              *CurrentUser
 }
 
 type loginProbeMode int
@@ -127,7 +137,7 @@ const (
 func waitForLoginSurface(ctx context.Context, page *hrod.Page, mode loginProbeMode) (loginSurface, error) {
 	ctx, cancel := context.WithTimeout(ctx, loginSurfaceWaitTimeout)
 	defer cancel()
-	probe := `(user, card, readImage, statusOnly) => {` + xhsVisibleJS + `
+	const common = `(user, card, readImage) => {` + xhsVisibleJS + `
 		const shown = selector => Array.from(document.querySelectorAll(selector)).find(el => !el.closest(card) && visibleWithSize(el));
 		if (shown('iframe[src*="captcha"], .captcha, .captcha-container')) return {risk:"安全验证"};
 		for (const el of document.querySelectorAll('[role="alert"], [role="dialog"], h1, h2, body > div, .verify-container, .error-message')) {
@@ -136,22 +146,36 @@ func waitForLoginSurface(ctx context.Context, page *hrod.Page, mode loginProbeMo
 			if (risk) return {risk:risk[0]};
 		}
 		const wall = shown('.login-container, .login-qrcode, .login-mask');
-		if (statusOnly && wall) return {guest:true};
+	`
+	const statusProbe = common + `
+		if (wall || shown('` + loginQRCodeSelector + `')) return {guest:true};
+		if (!shown(user)) return {user:false};
+		try { return {user:true, profile:(` + loginPageStateScript + `)()}; } catch { return {user:true}; }
+	}`
+	const qrProbe = common + `
 		const qr = shown('` + loginQRCodeSelector + `');
 		if (!wall && !qr) return {user:!!shown(user)};
-		if (statusOnly) return {guest:true};
 		const panel = qr ? qr.closest('.login-container, .login-mask') || (qr.parentElement === document.body ? null : qr.parentElement) : wall;
 		const expired = /二维码\s*(?:已)?(?:过期|失效)|刷新二维码|点击刷新(?:二维码)?/.test(panel?.innerText || '');
 		return {guest:true, expired, src:readImage && !expired ? qr?.getAttribute('src')?.trim() || '' : ''};
 	}`
+	probe := qrProbe
+	if mode == loginStatusOnly {
+		probe = statusProbe
+	}
 	for {
-		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard, mode == loginFetchQR || mode == loginCurrentQR, mode == loginStatusOnly)
+		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard, mode == loginFetchQR || mode == loginCurrentQR)
 		if err == nil {
 			if risk, _ := res.Value.Get("risk").Val().(string); risk != "" {
 				return loginSurface{}, errors.New("页面出现风险信号: " + risk)
 			}
 			src, _ := res.Value.Get("src").Val().(string)
 			state := loginSurface{User: res.Value.Get("user").Bool(), Guest: res.Value.Get("guest").Bool(), Expired: res.Value.Get("expired").Bool(), Src: src}
+			if state.User && mode == loginStatusOnly {
+				if raw, ok := res.Value.Get("profile").Val().(string); ok {
+					state.Profile, _ = currentUserFromState(raw)
+				}
+			}
 			if state.User || state.Guest && (mode != loginFetchQR || state.Expired || state.Src != "") {
 				return state, nil
 			}
