@@ -215,7 +215,11 @@ func (a *LoginAction) Login(ctx context.Context) error {
 }
 
 func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error) {
-	if err := a.prepareLoginPage(ctx, false); err != nil {
+	return a.FetchQrcodeImageOnPage(ctx, false)
+}
+
+func (a *LoginAction) FetchQrcodeImageOnPage(ctx context.Context, newPage bool) (string, bool, error) {
+	if err := a.prepareLoginPage(ctx, newPage); err != nil {
 		return "", false, err
 	}
 	state, err := waitForLoginSurface(ctx, a.page, loginFetchQR)

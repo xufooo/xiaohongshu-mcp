@@ -20,6 +20,78 @@ func TestLoginStatusProfileInSingleProbe(t *testing.T) {
 	}
 }
 
+func TestFetchQrcodeImageOnNewPageNavigatesWithoutURLLookup(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		response: []byte(`{}`),
+		runtimeResponses: [][]byte{
+			[]byte(`{"result":{"type":"object","value":{"guest":true,"src":"#qr"}}}`),
+		},
+	}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	src, loggedIn, err := NewLogin(page).FetchQrcodeImageOnPage(ctx, true)
+	if err != nil || src != "#qr" || loggedIn {
+		t.Fatalf("src=%q loggedIn=%v err=%v", src, loggedIn, err)
+	}
+	var targetQueries, navigations int
+	for _, method := range client.methodHistory {
+		if method == "Target.getTargetInfo" {
+			targetQueries++
+		}
+		if method == "Page.navigate" {
+			navigations++
+		}
+	}
+	if targetQueries != 0 || navigations != 1 {
+		t.Fatalf("target queries=%d navigations=%d methods=%v", targetQueries, navigations, client.methodHistory)
+	}
+}
+
+func TestFetchQrcodeImageReusesExplorePage(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		response: []byte(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/explore"}}`),
+		runtimeResponses: [][]byte{
+			[]byte(`{"result":{"type":"object","value":{"guest":true,"src":"#qr"}}}`),
+		},
+	}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	src, loggedIn, err := NewLogin(page).FetchQrcodeImage(ctx)
+	if err != nil || src != "#qr" || loggedIn {
+		t.Fatalf("src=%q loggedIn=%v err=%v", src, loggedIn, err)
+	}
+	var targetQueries, navigations int
+	for _, method := range client.methodHistory {
+		if method == "Target.getTargetInfo" {
+			targetQueries++
+		}
+		if method == "Page.navigate" {
+			navigations++
+		}
+	}
+	if targetQueries != 1 || navigations != 0 {
+		t.Fatalf("target queries=%d navigations=%d methods=%v", targetQueries, navigations, client.methodHistory)
+	}
+}
+
+func TestFetchQrcodeImageOnNewPageCancellationSkipsNavigation(t *testing.T) {
+	client := &currentPageURLCDPClient{}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := NewLogin(page).FetchQrcodeImageOnPage(ctx, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", err)
+	}
+	for _, method := range client.methodHistory {
+		if method == "Page.navigate" {
+			t.Fatalf("canceled request navigated: %v", client.methodHistory)
+		}
+	}
+}
+
 func TestLoginSurfaceAfterProbeDeadline(t *testing.T) {
 	client := &currentPageURLCDPClient{
 		runtimeBlockUntilDone: []bool{true},

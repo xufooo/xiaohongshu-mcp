@@ -894,7 +894,7 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 	}
 
 	loginAction := xiaohongshu.NewLogin(page)
-	img, loggedIn, err := loginAction.FetchQrcodeImage(ctx)
+	img, loggedIn, err := loginAction.FetchQrcodeImageOnPage(ctx, true)
 	if err != nil {
 		s.browserManager.Release(page)
 		return nil, err
