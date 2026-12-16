@@ -3474,6 +3474,47 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 	}
 }
 
+type loginCoverClient struct {
+	methods []string
+	urls    []string
+}
+
+func (c *loginCoverClient) Call(_ context.Context, _, method string, params interface{}) ([]byte, error) {
+	c.methods = append(c.methods, method)
+	if method == "Network.setBlockedURLs" {
+		data, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		var req struct{ URLs []string }
+		if err := json.Unmarshal(data, &req); err != nil {
+			return nil, err
+		}
+		c.urls = req.URLs
+	}
+	return nil, nil
+}
+
+func TestLimitLoginCovers(t *testing.T) {
+	for _, value := range []string{"-", "*.mp4*", ""} {
+		t.Setenv("XHS_BROWSER_BLOCK_URLS", value)
+		c := &loginCoverClient{}
+		if err := limitLoginCovers(c); err != nil || len(c.methods) != 0 {
+			t.Fatalf("override %q: %v %v", value, c.methods, err)
+		}
+	}
+	if err := os.Unsetenv("XHS_BROWSER_BLOCK_URLS"); err != nil {
+		t.Fatal(err)
+	}
+	c := &loginCoverClient{}
+	if err := limitLoginCovers(c); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.methods, []string{"Network.enable", "Network.setBlockedURLs"}) || !reflect.DeepEqual(c.urls, []string{"*://sns-webpic-*.xhscdn.com/*"}) {
+		t.Fatalf("unexpected filter: %+v", c)
+	}
+}
+
 func TestReleaseFailedLoginPageClosesBrowserOnce(t *testing.T) {
 	factory := newServiceBrowserFactory(t, nil, nil, nil, nil, t.TempDir())
 	manager := browser.NewManager(factory)

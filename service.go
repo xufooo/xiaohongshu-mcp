@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-rod/rod/lib/proto"
 	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/browser"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
@@ -674,6 +675,12 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 		}
 	}()
 
+	if err := limitLoginCovers(page.Rod.Context(ctx)); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		logrus.WithError(err).Warn("login cover filtering unavailable")
+	}
 	loginAction := xiaohongshu.NewLogin(page)
 	isLoggedIn, user, err := loginAction.LoginStatusWithUser(ctx, true)
 	if err != nil {
@@ -690,6 +697,16 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 	}
 
 	return response, nil
+}
+
+func limitLoginCovers(page proto.Client) error {
+	if _, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS"); configured {
+		return nil
+	}
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		return err
+	}
+	return (proto.NetworkSetBlockedURLs{Urls: []string{"*://sns-webpic-*.xhscdn.com/*"}}).Call(page)
 }
 
 type loginQrcodeSession struct {
