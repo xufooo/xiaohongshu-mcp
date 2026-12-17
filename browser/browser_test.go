@@ -1688,3 +1688,96 @@ func TestManagerStatsDefaults(t *testing.T) {
 		t.Fatalf("IdleTimeoutSecs = %d, 期望 1800", stats.IdleTimeoutSecs)
 	}
 }
+
+func TestResolvePendingPageCloseErrorUsesTargetDestroyedEvidence(t *testing.T) {
+	cases := []struct {
+		name                 string
+		targetID             string
+		retireBeforeDecision bool
+		wantError            bool
+	}{
+		{name: "matching target", targetID: "target-close-test"},
+		{name: "matching target already retired", targetID: "target-close-test", retireBeforeDecision: true},
+		{name: "unrelated target", targetID: "unrelated-target", wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &blockedPageCloseCDPClient{failPreflight: true}
+			page := newBlockedPageCloseFixture(t, client)
+			manager := NewManager(nil)
+			observed := make(chan proto.TargetTargetDestroyed, 1)
+			destroyed, stop := watchPageTargetDestroyedWithObserver(page, func(event proto.TargetTargetDestroyed) {
+				observed <- event
+			})
+			defer stop()
+			manager.mu.Lock()
+			pending := manager.retainResetPageLocked(page, page.Browser())
+			stopPendingPageTargetWatchLocked(pending)
+			pending.targetDestroyed, pending.stopTargetWatch = destroyed, stop
+			manager.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			queriesBeforeClose := client.queries()
+			if queriesBeforeClose != 0 {
+				t.Fatalf("fixture should start with no target queries: queries=%d", queriesBeforeClose)
+			}
+			closeErr := manager.ClosePageContext(ctx, page)
+			if closeErr == nil {
+				t.Fatal("preflight failure should retain the original close error")
+			}
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("close should fail before the context expires: %v", err)
+			}
+			if queries := client.queries(); queries != queriesBeforeClose+1 {
+				t.Fatalf("preflight failure should issue exactly one target query: before=%d after=%d", queriesBeforeClose, queries)
+			}
+			if pendingPageForTest(manager, page) != pending {
+				t.Fatal("failed close should retain the original pending record")
+			}
+			if err := client.emitTargetDestroyed(ctx, tc.targetID); err != nil {
+				t.Fatalf("emit targetDestroyed event: %v", err)
+			}
+			select {
+			case event := <-observed:
+				if string(event.TargetID) != tc.targetID {
+					t.Fatalf("observed target %q, want %q", event.TargetID, tc.targetID)
+				}
+			case <-ctx.Done():
+				t.Fatalf("watcher did not consume targetDestroyed event: %v", ctx.Err())
+			}
+
+			if tc.retireBeforeDecision {
+				manager.mu.Lock()
+				cleanupErr := manager.cleanupErrorLocked()
+				manager.mu.Unlock()
+				if cleanupErr != nil {
+					t.Fatalf("cleanup of matching destroyed target: %v", cleanupErr)
+				}
+				if pendingPageForTest(manager, page) != nil {
+					t.Fatal("cleanup should retire the matching pending record")
+				}
+			}
+
+			gotErr := manager.resolvePendingPageCloseError(pending, closeErr)
+			if queries := client.queries(); queries != queriesBeforeClose+1 {
+				t.Fatalf("resolving targetDestroyed evidence must not issue another target query: before=%d after=%d", queriesBeforeClose, queries)
+			}
+			if tc.wantError {
+				if gotErr != closeErr {
+					t.Fatalf("unrelated event must preserve original error: got %v, want %v", gotErr, closeErr)
+				}
+				if pendingPageForTest(manager, page) != pending {
+					t.Fatal("unrelated event must preserve the original pending record")
+				}
+				return
+			}
+			if gotErr != nil {
+				t.Fatalf("matching destroyed target should clear close error: %v", gotErr)
+			}
+			if pendingPageForTest(manager, page) != nil {
+				t.Fatal("matching destroyed target should retire the pending record")
+			}
+		})
+	}
+}

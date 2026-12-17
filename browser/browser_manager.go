@@ -648,7 +648,13 @@ func (m *Manager) ClosePageContext(ctx context.Context, page *hrod.Page) error {
 // Only the caller still holding the browser lease may escalate target cleanup.
 func (m *Manager) closePageWithBrowserFallback(ctx context.Context, page *hrod.Page) error {
 	browser := page.Browser()
-	err := m.ClosePageContext(ctx, page)
+	m.mu.Lock()
+	pending := m.retainResetPageLocked(page, browser)
+	m.mu.Unlock()
+	err := m.closePendingPageRecord(ctx, pending)
+	if err != nil {
+		err = m.resolvePendingPageCloseError(pending, err)
+	}
 	if err != nil {
 		browserErr := m.discardBrowser(ctx, browser)
 		if browser != nil && browserErr == nil {
@@ -657,6 +663,19 @@ func (m *Manager) closePageWithBrowserFallback(ctx context.Context, page *hrod.P
 		return errors.Join(err, browserErr)
 	}
 	return nil
+}
+
+func (m *Manager) resolvePendingPageCloseError(pending *pendingPage, err error) error {
+	if err == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pending != nil && pending.operation == nil && pendingTargetDestroyed(pending) {
+		m.removeResetPageRecordLocked(pending)
+		return nil
+	}
+	return err
 }
 
 // idleCloseDelay 选择页面释放后的浏览器空闲关闭延迟。
