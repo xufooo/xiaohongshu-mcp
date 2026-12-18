@@ -153,6 +153,21 @@ GET /api/v1/login/status
 }
 ```
 
+扫码确认尚未被网页确认时，接口返回 `is_logged_in: false` 和 `pending: true`：
+
+```json
+{
+  "success": true,
+  "data": {
+    "is_logged_in": false,
+    "pending": true
+  },
+  "message": "检查登录状态成功"
+}
+```
+
+客户端必须先判断 `pending`，再判断 `is_logged_in`。`pending: true` 表示扫码登录仍在等待网页确认，不等同于已确认未登录；等待后再次调用本接口即可，无需重新获取二维码。非 pending 响应省略 `pending` 字段。只根据 `is_logged_in` 判断的旧消费者会把等待中的状态当作未登录，可能错误提示用户重新扫码；需要更新为优先处理 `pending`。
+
 #### 2.2 获取登录二维码
 
 获取登录二维码，用于用户扫码登录。

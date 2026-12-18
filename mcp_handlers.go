@@ -236,6 +236,16 @@ func (s *AppServer) handleCheckLoginStatus(ctx context.Context) *MCPToolResult {
 			Hint:   "调用 start_page 拿 session_id 后即可搜索、打开笔记和互动",
 		})}
 	}
+	if status.Pending {
+		return &MCPToolResult{Content: appendNextStep([]MCPContent{{
+			Type: "text",
+			Text: "⏳ 正在等待网页完成登录确认，暂时无法确认登录状态。",
+		}}, xiaohongshu.NextStep{
+			Tool:   "check_login_status",
+			Reason: "扫码登录流程仍在等待网页确认",
+			Hint:   "请等待网页完成登录后再检查；无需重新获取二维码。",
+		})}
+	}
 	return &MCPToolResult{Content: appendNextStep([]MCPContent{{
 		Type: "text",
 		Text: "❌ 未登录",

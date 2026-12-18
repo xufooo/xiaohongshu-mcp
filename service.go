@@ -450,6 +450,7 @@ type PublishRequest struct {
 
 type LoginStatusResponse struct {
 	IsLoggedIn bool   `json:"is_logged_in"`
+	Pending    bool   `json:"pending,omitempty"`
 	Username   string `json:"username,omitempty"` // 当前登录账号的昵称
 	UserID     string `json:"user_id,omitempty"`  // 用户唯一标识（个人主页 URL 中的 ID）
 }
@@ -660,9 +661,9 @@ func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
 
 func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *LoginStatusResponse, err error) {
 	// 待扫码期间二维码 worker 独占浏览器和页面；这里不能导航或读取同一页面。
-	// 返回保守的未登录状态，避免 CheckLoginStatus 与扫码轮询竞争页面。
+	// 返回待确认状态，避免 CheckLoginStatus 与扫码轮询竞争页面。
 	if s.liveLoginQrcode() != nil {
-		return &LoginStatusResponse{IsLoggedIn: false}, nil
+		return &LoginStatusResponse{Pending: true}, nil
 	}
 
 	page, err := s.acquirePageFor(ctx, "check_login_status")
@@ -934,9 +935,14 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 }
 
 func (s *XiaohongshuService) waitLoginQrcode(ctx context.Context, session *loginQrcodeSession) {
+	probeSummary := xiaohongshu.LoginProbeSummary{Signal: "no_signal"}
+	exitReason := "worker_exit"
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			logrus.Errorf("login qrcode wait panicked: %v", recovered)
+		logLoginQrcodeExit(exitReason, probeSummary)
+	}()
+	defer func() {
+		if recover() != nil {
+			exitReason = "panic"
 		}
 	}()
 	defer func() {
@@ -950,34 +956,80 @@ func (s *XiaohongshuService) waitLoginQrcode(ctx context.Context, session *login
 		}
 	}()
 
-	loggedIn, err := xiaohongshu.NewLogin(session.page).WaitForLogin(ctx)
+	loggedIn, probeSummary, err := xiaohongshu.NewLogin(session.page).WaitForLoginWithDiagnostics(ctx)
 	if err != nil {
-		switch ctx.Err() {
-		case context.DeadlineExceeded:
-			logrus.Warn("等待扫码登录超时，未进入 cookies 保存阶段")
-		case context.Canceled:
-			logrus.Info("扫码登录已取消")
-		default:
-			logrus.Warnf("等待扫码登录失败，待扫码会话已结束: %v", err)
-		}
+		exitReason = loginQrcodeExitReason(ctx, err, probeSummary)
 		return
 	}
 	if !loggedIn {
-		logrus.Warn("等待扫码登录超时，待扫码会话已结束")
+		exitReason = "not_confirmed"
 		return
 	}
 	for attempt := 1; attempt <= 3; attempt++ {
 		if err := s.saveAuthenticatedCookies(ctx, session); err == nil {
+			exitReason = "authenticated"
 			logrus.Info("扫码登录成功，已保存 cookies")
 			return
 		}
 		if attempt < 3 {
 			if err := session.page.Context(ctx).Sleep(500 * time.Millisecond); err != nil {
+				exitReason = "save_interrupted"
 				return
 			}
 		}
 	}
+	exitReason = "cookie_save_failed"
 	logrus.Warn("扫码登录成功，但保存 cookies 阶段失败")
+}
+
+func loginQrcodeExitReason(ctx context.Context, err error, summary xiaohongshu.LoginProbeSummary) string {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return "deadline"
+	case context.Canceled:
+		return "canceled"
+	}
+	if err == nil {
+		return "not_confirmed"
+	}
+	switch summary.Failure {
+	case "surface_timeout", "risk_signal", "qrcode_expired", "probe_failed":
+		return summary.Failure
+	default:
+		return "probe_failed"
+	}
+}
+
+func loginQrcodeExitLevel(exitReason string) logrus.Level {
+	switch exitReason {
+	case "panic":
+		return logrus.ErrorLevel
+	case "authenticated", "canceled", "not_confirmed", "save_interrupted", "worker_exit":
+		return logrus.InfoLevel
+	default:
+		return logrus.WarnLevel
+	}
+}
+
+func logLoginQrcodeExit(exitReason string, probeSummary xiaohongshu.LoginProbeSummary) {
+	var lastValidProbeAgeMS interface{}
+	if !probeSummary.LastValidProbeAt.IsZero() {
+		lastValidProbeAgeMS = time.Since(probeSummary.LastValidProbeAt).Milliseconds()
+	}
+	logger := logrus.WithFields(logrus.Fields{
+		"exit_reason":             exitReason,
+		"probe_signal":            probeSummary.Signal,
+		"eval_timeout":            probeSummary.EvalTimedOut,
+		"last_valid_probe_age_ms": lastValidProbeAgeMS,
+	})
+	switch loginQrcodeExitLevel(exitReason) {
+	case logrus.ErrorLevel:
+		logger.Error("扫码网页登录探测摘要")
+	case logrus.WarnLevel:
+		logger.Warn("扫码网页登录探测摘要")
+	default:
+		logger.Info("扫码网页登录探测摘要")
+	}
 }
 
 // PublishContent 发布内容

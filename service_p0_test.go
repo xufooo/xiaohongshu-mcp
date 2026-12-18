@@ -29,6 +29,7 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/headless_browser"
 	"github.com/xpzouying/xiaohongshu-mcp/browser"
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
@@ -4977,5 +4978,147 @@ func TestGetFeedDetailCommentsBatchStandaloneWithoutPageContextPreservesCursor(t
 	}
 	if _, ok := service.commentReplays.Load("input"); ok {
 		t.Fatal("failed operation must not commit a replay")
+	}
+}
+
+func TestCheckLoginStatusPendingKeepsWorkerAndMCPGuidance(t *testing.T) {
+	workerCanceled := false
+	service := &XiaohongshuService{}
+	session := &loginQrcodeSession{
+		expiresAt: time.Now().Add(time.Minute),
+		cancel:    func() { workerCanceled = true },
+	}
+	service.loginQRMu.Lock()
+	service.loginQR = session
+	service.loginQRMu.Unlock()
+
+	status, err := service.CheckLoginStatus(context.Background())
+	if err != nil || status == nil || !status.Pending || status.IsLoggedIn || workerCanceled {
+		t.Fatalf("pending status=%+v err=%v workerCanceled=%v", status, err, workerCanceled)
+	}
+	wire, err := json.Marshal(status)
+	if err != nil || !strings.Contains(string(wire), `"pending":true`) {
+		t.Fatalf("pending response JSON=%s err=%v", wire, err)
+	}
+	httpWire, err := json.Marshal(SuccessResponse{Success: true, Data: status})
+	if err != nil || !strings.Contains(string(httpWire), `"data":{"is_logged_in":false,"pending":true}`) {
+		t.Fatalf("HTTP success envelope=%s err=%v", httpWire, err)
+	}
+	legacyWire, err := json.Marshal(&LoginStatusResponse{IsLoggedIn: false})
+	if err != nil || strings.Contains(string(legacyWire), `"pending"`) {
+		t.Fatalf("non-pending response must omit pending: %s err=%v", legacyWire, err)
+	}
+
+	result := (&AppServer{xiaohongshuService: service}).handleCheckLoginStatus(context.Background())
+	var text strings.Builder
+	for _, content := range result.Content {
+		text.WriteString(content.Text)
+		text.WriteByte('\n')
+	}
+	if !strings.Contains(text.String(), "等待网页完成登录确认") ||
+		!strings.Contains(text.String(), `"tool": "check_login_status"`) ||
+		strings.Contains(text.String(), "get_login_qrcode") || strings.Contains(text.String(), "❌ 未登录") {
+		t.Fatalf("pending MCP guidance=%s", text.String())
+	}
+}
+
+func TestWaitLoginQrcodeLogsOneSanitizedExitSummary(t *testing.T) {
+	if os.Getenv("ROD_BROWSER_BIN") == "" {
+		if _, ok := launcher.LookPath(); !ok {
+			t.Skip("未找到 Chrome/Chromium，跳过登录 worker 退出测试")
+		}
+	}
+	logger := logrus.StandardLogger()
+	oldOutput, oldFormatter, oldLevel := logger.Out, logger.Formatter, logger.GetLevel()
+	var output strings.Builder
+	logger.SetOutput(&output)
+	logger.SetFormatter(&logrus.JSONFormatter{})
+	logger.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(oldOutput)
+		logger.SetFormatter(oldFormatter)
+		logger.SetLevel(oldLevel)
+	})
+
+	profileDir := t.TempDir()
+	manager := browser.NewManager(newServiceBrowserFactory(t, nil, nil, nil, nil, profileDir), browser.WithIdleTimeout(time.Minute))
+	var page *hrod.Page
+	workerDone := make(chan struct{})
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	workerStarted := false
+	t.Cleanup(func() {
+		cancelWorker()
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelCleanup()
+		if workerStarted {
+			select {
+			case <-workerDone:
+			case <-cleanupCtx.Done():
+				t.Errorf("waitLoginQrcode did not join: %v", cleanupCtx.Err())
+			}
+		} else if page != nil {
+			if err := manager.ReleaseAndCloseContext(cleanupCtx, page); err != nil {
+				t.Errorf("release login worker fixture page: %v", err)
+			}
+		}
+		if err := manager.Close(cleanupCtx); err != nil {
+			t.Errorf("close login worker fixture browser: %v", err)
+		}
+	})
+	acquireCtx, cancelAcquire := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelAcquire()
+	var err error
+	page, err = acquireForWithWatchdog(manager, profileDir, acquireCtx, cancelAcquire, "login_qrcode_worker_test", 35*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := page.Context(acquireCtx).Eval(`() => {
+		document.querySelectorAll = () => { throw new Error("private page detail"); };
+		return true;
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	service := &XiaohongshuService{browserManager: manager}
+	session := &loginQrcodeSession{
+		page: page,
+		done: make(chan struct{}),
+	}
+	service.loginQRMu.Lock()
+	service.loginQR = session
+	service.loginQRMu.Unlock()
+	workerStarted = true
+	go func() {
+		service.waitLoginQrcode(workerCtx, session)
+		close(workerDone)
+	}()
+	select {
+	case <-workerDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("waitLoginQrcode did not exit")
+	}
+	select {
+	case <-session.done:
+	default:
+		t.Fatal("worker exit did not close session.done")
+	}
+
+	if got := strings.Count(output.String(), "扫码网页登录探测摘要"); got != 1 {
+		t.Fatalf("expected one worker exit summary, got %d: %q", got, output.String())
+	}
+	if strings.Contains(output.String(), "private page detail") {
+		t.Fatalf("worker logs leaked CDP error details: %q", output.String())
+	}
+	var record map[string]interface{}
+	for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+		if strings.Contains(line, "扫码网页登录探测摘要") {
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if record["level"] != "warning" || record["exit_reason"] != "probe_failed" ||
+		record["probe_signal"] != "no_signal" || record["eval_timeout"] != false ||
+		record["last_valid_probe_age_ms"] != nil {
+		t.Fatalf("unexpected sanitized worker exit summary: %v", record)
 	}
 }

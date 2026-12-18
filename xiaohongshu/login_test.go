@@ -225,3 +225,138 @@ func TestParseLoginPageStateRejectsMissingEvalValue(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginAwaitScanSummaryReusesProbeAndKeepsAuthDecision(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		runtimeResponses: [][]byte{[]byte(`{"result":{"type":"object","value":{"guest":true,"wall":true,"qr":true,"userEntry":true}}}`)},
+	}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	summary := LoginProbeSummary{Signal: "no_signal"}
+	state, err := waitForLoginSurfaceObserved(ctx, page, loginAwaitScan, &summary)
+	if err != nil || state.User || !state.Guest || !state.Wall || !state.QR || !state.UserEntry {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	if summary.Signal != "login_wall_and_qrcode_and_user_entry" || summary.LastValidProbeAt.IsZero() || summary.EvalTimedOut || client.runtimeCall != 1 {
+		t.Fatalf("summary=%+v runtime evaluations=%d", summary, client.runtimeCall)
+	}
+}
+
+func TestLoginAwaitScanSummarySeparatesOuterDeadlineFromEvaluationTimeout(t *testing.T) {
+	client := &currentPageURLCDPClient{runtimeBlockUntilDone: []bool{true}}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	summary := LoginProbeSummary{Signal: "no_signal"}
+	_, err := waitForLoginSurfaceObserved(ctx, page, loginAwaitScan, &summary)
+	if !errors.Is(err, context.DeadlineExceeded) || summary.EvalTimedOut || summary.Failure != "" || !summary.LastValidProbeAt.IsZero() || client.runtimeCall != 1 {
+		t.Fatalf("summary=%+v calls=%d err=%v", summary, client.runtimeCall, err)
+	}
+}
+
+func TestLoginAwaitScanSeparatesCDPEvaluationTimeoutFromUnknownError(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantEvalTimedOut bool
+		wantFailure     string
+	}{
+		{name: "CDP evaluation timeout", err: errors.New("Runtime.evaluate timed out"), wantEvalTimedOut: true, wantFailure: "probe_failed"},
+		{name: "unknown CDP error", err: errors.New("temporary probe failure"), wantFailure: "probe_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &currentPageURLCDPClient{}
+			page := newCurrentPageURLSession(t, client).page
+			client.err = tc.err
+			client.forceErr = true
+			callsBeforeProbe := client.calls
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			summary := LoginProbeSummary{Signal: "no_signal"}
+			_, err := waitForLoginSurfaceObserved(ctx, page, loginAwaitScan, &summary)
+			if err == nil || summary.EvalTimedOut != tc.wantEvalTimedOut || summary.Failure != tc.wantFailure || client.calls != callsBeforeProbe+1 {
+				t.Fatalf("summary=%+v calls=%d err=%v", summary, client.calls, err)
+			}
+		})
+	}
+}
+
+func TestLoginAwaitScanEvaluationTimeoutRecoversAndRecordsProbeTime(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		runtimeBlockUntilDone: []bool{true},
+		runtimeResponses: [][]byte{
+			nil,
+			[]byte(`{"result":{"type":"object","value":{"guest":true,"wall":true}}}`),
+		},
+	}
+	page := newCurrentPageURLSession(t, client).page
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	started := time.Now()
+	summary := LoginProbeSummary{Signal: "no_signal"}
+	state, err := waitForLoginSurfaceObserved(ctx, page, loginAwaitScan, &summary)
+	if err != nil || !state.Guest || !summary.EvalTimedOut || summary.Failure != "" || client.runtimeCall != 2 {
+		t.Fatalf("state=%+v summary=%+v calls=%d err=%v", state, summary, client.runtimeCall, err)
+	}
+	if summary.LastValidProbeAt.Before(started.Add(15*time.Second)) || summary.LastValidProbeAt.After(time.Now()) {
+		t.Fatalf("last valid probe must be a timestamp from the recovered evaluation: %s", summary.LastValidProbeAt)
+	}
+}
+
+func TestLoginAwaitScanReportsRiskAndQrcodeExpiry(t *testing.T) {
+	page := navigateFixturePage(t)
+	for _, tc := range []struct {
+		name       string
+		html       string
+		wantSignal string
+		wantFail   string
+	}{
+		{name: "risk", html: `<div class="captcha-container" style="height:80px">安全验证</div>`, wantSignal: "risk_signal", wantFail: "risk_signal"},
+		{name: "expired", html: `<div class="login-container"><img class="qrcode-img" width="80" height="80" src="#old"><span>二维码已过期</span></div>`, wantSignal: "login_wall_and_qrcode", wantFail: "qrcode_expired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '`+tc.html+`' }`); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, summary, err := NewLogin(page).WaitForLoginWithDiagnostics(ctx)
+			if err == nil || summary.Signal != tc.wantSignal || summary.Failure != tc.wantFail || summary.LastValidProbeAt.IsZero() {
+				t.Fatalf("summary=%+v err=%v", summary, err)
+			}
+		})
+	}
+}
+
+func TestLoginProbeSignalDistinguishesAllDomCombinations(t *testing.T) {
+	for mask := 0; mask < 8; mask++ {
+		state := loginSurface{Wall: mask&1 != 0, QR: mask&2 != 0, UserEntry: mask&4 != 0}
+		want := []string{
+			"no_signal",
+			"login_wall",
+			"qrcode",
+			"login_wall_and_qrcode",
+			"user_entry",
+			"login_wall_and_user_entry",
+			"qrcode_and_user_entry",
+			"login_wall_and_qrcode_and_user_entry",
+		}[mask]
+		if got := loginProbeSignal(state); got != want {
+			t.Fatalf("mask=%03b signal=%q want %q", mask, got, want)
+		}
+	}
+}
+
+func TestLoginProbeDoesNotClassifyQrcodeImageAsLoginWall(t *testing.T) {
+	page := navigateFixturePage(t)
+	if err := navigateFixtureEval(page, `() => { document.body.innerHTML = '<img class="login-qrcode" width="80" height="80" src="#qr">' }`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	state, err := waitForLoginSurface(ctx, page, loginAwaitScan)
+	if err != nil || !state.Guest || state.Wall || !state.QR || loginProbeSignal(state) != "qrcode" {
+		t.Fatalf("state=%+v signal=%q err=%v", state, loginProbeSignal(state), err)
+	}
+}
