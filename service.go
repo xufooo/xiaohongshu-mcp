@@ -676,11 +676,8 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (result *Logi
 		}
 	}()
 
-	if err := limitLoginCovers(page.Rod.Context(ctx)); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		logrus.WithError(err).Warn("login cover filtering unavailable")
+	if err := prepareLoginPage(ctx, page.Rod.Context(ctx)); err != nil {
+		return nil, err
 	}
 	loginAction := xiaohongshu.NewLogin(page)
 	isLoggedIn, user, err := loginAction.LoginStatusWithUser(ctx, true)
@@ -710,7 +707,18 @@ func limitLoginCovers(page proto.Client) error {
 	return (proto.NetworkSetBlockedURLs{Urls: []string{"*://sns-webpic-*.xhscdn.com/*"}}).Call(page)
 }
 
-func prepareLoginQrcodePage(ctx context.Context, page proto.Client) error {
+func prepareLoginPage(ctx context.Context, page proto.Client) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := (proto.EmulationSetDeviceMetricsOverride{
+		Width:             1280,
+		Height:            720,
+		DeviceScaleFactor: 1,
+		Mobile:            false,
+	}).Call(page); err != nil && ctx.Err() == nil {
+		logrus.WithError(err).Warn("login viewport setup unavailable")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -946,7 +954,7 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 		return nil, err
 	}
 
-	if err := prepareLoginQrcodePage(ctx, page.Rod.Context(ctx)); err != nil {
+	if err := prepareLoginPage(ctx, page.Rod.Context(ctx)); err != nil {
 		s.browserManager.Release(page)
 		return nil, err
 	}

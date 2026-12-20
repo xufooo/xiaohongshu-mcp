@@ -3478,16 +3478,25 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 type loginCoverClient struct {
 	methods []string
 	urls    []string
+	metrics json.RawMessage
+	failOn  string
 	err     error
 	after   func()
 }
 
 func (c *loginCoverClient) Call(_ context.Context, _, method string, params interface{}) ([]byte, error) {
 	c.methods = append(c.methods, method)
+	if method == "Emulation.setDeviceMetricsOverride" {
+		data, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		c.metrics = data
+	}
 	if c.after != nil {
 		c.after()
 	}
-	if c.err != nil {
+	if c.err != nil && (c.failOn == "" || c.failOn == method) {
 		return nil, c.err
 	}
 	if method == "Network.setBlockedURLs" {
@@ -3524,7 +3533,7 @@ func TestLimitLoginCovers(t *testing.T) {
 	}
 }
 
-func TestPrepareLoginQrcodePageBestEffortAndCancellation(t *testing.T) {
+func TestPrepareLoginPageSetsDesktopViewportAndPreservesBestEffort(t *testing.T) {
 	previous, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS")
 	if err := os.Unsetenv("XHS_BROWSER_BLOCK_URLS"); err != nil {
 		t.Fatal(err)
@@ -3536,21 +3545,99 @@ func TestPrepareLoginQrcodePageBestEffortAndCancellation(t *testing.T) {
 			_ = os.Unsetenv("XHS_BROWSER_BLOCK_URLS")
 		}
 	})
-	client := &loginCoverClient{err: errors.New("blocked-url setup failed")}
-	if err := prepareLoginQrcodePage(context.Background(), client); err != nil || !reflect.DeepEqual(client.methods, []string{"Network.enable"}) {
-		t.Fatalf("filter failure did not fall back: methods=%v err=%v", client.methods, err)
+	client := &loginCoverClient{}
+	if err := prepareLoginPage(context.Background(), client); err != nil {
+		t.Fatal(err)
 	}
+	wantMethods := []string{"Emulation.setDeviceMetricsOverride", "Network.enable", "Network.setBlockedURLs"}
+	if !reflect.DeepEqual(client.methods, wantMethods) {
+		t.Fatalf("page setup order = %v, want %v", client.methods, wantMethods)
+	}
+	var metrics map[string]interface{}
+	if err := json.Unmarshal(client.metrics, &metrics); err != nil {
+		t.Fatalf("viewport params are not valid JSON: %v", err)
+	}
+	if metrics["width"] != float64(1280) || metrics["height"] != float64(720) ||
+		metrics["deviceScaleFactor"] != float64(1) || metrics["mobile"] != false {
+		t.Fatalf("desktop viewport params = %v", metrics)
+	}
+	if _, ok := metrics["mobile"]; !ok {
+		t.Fatalf("mobile must be explicitly false: %v", metrics)
+	}
+
+	client = &loginCoverClient{failOn: "Emulation.setDeviceMetricsOverride", err: errors.New("viewport setup failed")}
+	if err := prepareLoginPage(context.Background(), client); err != nil || !reflect.DeepEqual(client.methods, wantMethods) {
+		t.Fatalf("viewport failure did not continue to cover filtering: methods=%v err=%v", client.methods, err)
+	}
+	client = &loginCoverClient{failOn: "Network.setBlockedURLs", err: errors.New("cover setup failed")}
+	if err := prepareLoginPage(context.Background(), client); err != nil || !reflect.DeepEqual(client.methods, wantMethods) {
+		t.Fatalf("cover failure did not remain best-effort: methods=%v err=%v", client.methods, err)
+	}
+
+	t.Setenv("XHS_BROWSER_BLOCK_URLS", "-")
+	client = &loginCoverClient{}
+	if err := prepareLoginPage(context.Background(), client); err != nil || !reflect.DeepEqual(client.methods, []string{"Emulation.setDeviceMetricsOverride"}) {
+		t.Fatalf("explicit cover configuration was ignored: methods=%v err=%v", client.methods, err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	client = &loginCoverClient{}
-	if err := prepareLoginQrcodePage(ctx, client); !errors.Is(err, context.Canceled) || len(client.methods) != 0 {
+	if err := prepareLoginPage(ctx, client); !errors.Is(err, context.Canceled) || len(client.methods) != 0 {
 		t.Fatalf("pre-canceled err=%v methods=%v", err, client.methods)
 	}
 	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
 	client = &loginCoverClient{after: cancel}
-	if err := prepareLoginQrcodePage(ctx, client); !errors.Is(err, context.Canceled) {
-		t.Fatalf("filter cancellation was ignored: %v", err)
+	if err := prepareLoginPage(ctx, client); !errors.Is(err, context.Canceled) || !reflect.DeepEqual(client.methods, []string{"Emulation.setDeviceMetricsOverride"}) {
+		t.Fatalf("viewport cancellation was ignored: methods=%v err=%v", client.methods, err)
+	}
+}
+
+func TestLoginPathsPreparePageBeforeAuthentication(t *testing.T) {
+	_, testFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("无法定位 service_p0_test.go 以读取 service.go")
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filepath.Join(filepath.Dir(testFile), "service.go"), nil, parser.AllErrors)
+	if err != nil {
+		t.Fatalf("解析 service.go 失败: %v", err)
+	}
+	for method, authenticationCall := range map[string]string{
+		"CheckLoginStatus": "LoginStatusWithUser",
+		"GetLoginQrcode":   "FetchQrcodeImageOnPage",
+	} {
+		var prepare, authenticate token.Pos
+		for _, declaration := range file.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok || function.Name.Name != method || function.Body == nil {
+				continue
+			}
+			ast.Inspect(function.Body, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				name := ""
+				switch callee := call.Fun.(type) {
+				case *ast.Ident:
+					name = callee.Name
+				case *ast.SelectorExpr:
+					name = callee.Sel.Name
+				}
+				if name == "prepareLoginPage" {
+					prepare = call.Pos()
+				}
+				if name == authenticationCall {
+					authenticate = call.Pos()
+				}
+				return true
+			})
+		}
+		if prepare == token.NoPos || authenticate == token.NoPos || prepare >= authenticate {
+			t.Fatalf("%s must prepare the login page before %s: prepare=%v auth=%v", method, authenticationCall, prepare, authenticate)
+		}
 	}
 }
 
