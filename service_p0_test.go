@@ -3478,10 +3478,18 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 type loginCoverClient struct {
 	methods []string
 	urls    []string
+	err     error
+	after   func()
 }
 
 func (c *loginCoverClient) Call(_ context.Context, _, method string, params interface{}) ([]byte, error) {
 	c.methods = append(c.methods, method)
+	if c.after != nil {
+		c.after()
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
 	if method == "Network.setBlockedURLs" {
 		data, err := json.Marshal(params)
 		if err != nil {
@@ -3513,6 +3521,36 @@ func TestLimitLoginCovers(t *testing.T) {
 	}
 	if !reflect.DeepEqual(c.methods, []string{"Network.enable", "Network.setBlockedURLs"}) || !reflect.DeepEqual(c.urls, []string{"*://sns-webpic-*.xhscdn.com/*"}) {
 		t.Fatalf("unexpected filter: %+v", c)
+	}
+}
+
+func TestPrepareLoginQrcodePageBestEffortAndCancellation(t *testing.T) {
+	previous, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS")
+	if err := os.Unsetenv("XHS_BROWSER_BLOCK_URLS"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if configured {
+			_ = os.Setenv("XHS_BROWSER_BLOCK_URLS", previous)
+		} else {
+			_ = os.Unsetenv("XHS_BROWSER_BLOCK_URLS")
+		}
+	})
+	client := &loginCoverClient{err: errors.New("blocked-url setup failed")}
+	if err := prepareLoginQrcodePage(context.Background(), client); err != nil || !reflect.DeepEqual(client.methods, []string{"Network.enable"}) {
+		t.Fatalf("filter failure did not fall back: methods=%v err=%v", client.methods, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client = &loginCoverClient{}
+	if err := prepareLoginQrcodePage(ctx, client); !errors.Is(err, context.Canceled) || len(client.methods) != 0 {
+		t.Fatalf("pre-canceled err=%v methods=%v", err, client.methods)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	client = &loginCoverClient{after: cancel}
+	if err := prepareLoginQrcodePage(ctx, client); !errors.Is(err, context.Canceled) {
+		t.Fatalf("filter cancellation was ignored: %v", err)
 	}
 }
 
@@ -4749,8 +4787,6 @@ func TestLoginQrcodeSessionReuse(t *testing.T) {
 		t.Fatal("有效期内应返回同一会话")
 	}
 
-	// liveLoginQrcode 只做并发安全的句柄读取；页面上的二维码/登录态由
-	// CurrentQrcodeImage 在真实 page 上判断，不能用 nil page 走复用路径。
 	session.expiresAt = now.Add(-time.Minute)
 	if got := service.liveLoginQrcode(); got != session {
 		t.Fatal("本地 TTL 过期不应伪装成页面状态并直接丢弃会话")
@@ -4772,6 +4808,104 @@ func TestLoginQrcodeSessionReuse(t *testing.T) {
 	}
 	if service.liveLoginQrcode() != nil {
 		t.Fatal("清理后不应残留会话")
+	}
+}
+
+func TestGetLoginQrcodeReuseRequiresCurrentVisibleImage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    string
+		wantImage string
+		wantErr   bool
+		expired   bool
+		replaced  bool
+		ended     bool
+	}{
+		{name: "current image returned", result: "new-image", wantImage: "new-image"},
+		{name: "missing current image rejected", wantErr: true},
+		{name: "locally expired session rejected", wantErr: true, expired: true},
+		{name: "replaced session rejected", result: "new-image", wantErr: true, replaced: true},
+		{name: "ended worker rejected", wantErr: true, ended: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &loginQrcodeSession{img: "stale-image", expiresAt: time.Now().Add(time.Minute), done: make(chan struct{}), refresh: make(chan xiaohongshu.LoginQrcodeRefreshRequest)}
+			if tc.expired {
+				session.expiresAt = time.Now().Add(-time.Minute)
+			}
+			if tc.ended {
+				close(session.done)
+			}
+			service := &XiaohongshuService{loginQR: session}
+			if !tc.expired && !tc.ended {
+				go func() {
+					request := <-session.refresh
+					if tc.replaced {
+						service.loginQRMu.Lock()
+						service.loginQRGeneration++
+						service.loginQR = &loginQrcodeSession{generation: service.loginQRGeneration}
+						service.loginQRMu.Unlock()
+					}
+					request.Result <- tc.result
+				}()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			response, err := service.GetLoginQrcode(ctx)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("response=%+v err=%v", response, err)
+			}
+			if tc.wantErr {
+				if response != nil {
+					t.Fatalf("refresh without a current image returned a response: %+v", response)
+				}
+				return
+			}
+			if response == nil || response.Img != tc.wantImage {
+				t.Fatalf("response=%+v cached=%q", response, session.img)
+			}
+		})
+	}
+}
+
+func TestGetLoginQrcodeReuseCancellationDoesNotBlockWorkerResult(t *testing.T) {
+	session := &loginQrcodeSession{img: "stale", expiresAt: time.Now().Add(time.Minute), done: make(chan struct{}), refresh: make(chan xiaohongshu.LoginQrcodeRefreshRequest)}
+	service := &XiaohongshuService{loginQR: session}
+	requestReceived := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		request := <-session.refresh
+		close(requestReceived)
+		<-releaseWorker
+		request.Result <- "current-image"
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.GetLoginQrcode(ctx)
+		done <- err
+	}()
+	select {
+	case <-requestReceived:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("refresh request was not submitted")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled caller did not return")
+	}
+	close(releaseWorker)
+	select {
+	case <-workerDone:
+	case <-time.After(time.Second):
+		t.Fatal("worker blocked delivering canceled request result")
 	}
 }
 

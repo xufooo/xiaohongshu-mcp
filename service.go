@@ -710,12 +710,23 @@ func limitLoginCovers(page proto.Client) error {
 	return (proto.NetworkSetBlockedURLs{Urls: []string{"*://sns-webpic-*.xhscdn.com/*"}}).Call(page)
 }
 
+func prepareLoginQrcodePage(ctx context.Context, page proto.Client) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := limitLoginCovers(page); err != nil && ctx.Err() == nil {
+		logrus.WithError(err).Warn("login cover filtering unavailable")
+	}
+	return ctx.Err()
+}
+
 type loginQrcodeSession struct {
 	img        string
 	expiresAt  time.Time
 	page       *hrod.Page
 	cancel     context.CancelFunc
 	done       chan struct{}
+	refresh    chan xiaohongshu.LoginQrcodeRefreshRequest
 	generation uint64
 	cleanupErr error
 }
@@ -863,6 +874,57 @@ func (s *XiaohongshuService) resumeLoginQrcode() {
 	s.loginQRMu.Unlock()
 }
 
+func (s *XiaohongshuService) reuseLoginQrcode(ctx context.Context, session *loginQrcodeSession) (*LoginQrcodeResponse, error) {
+	check := func() (time.Duration, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		remaining := time.Until(session.expiresAt).Round(time.Second)
+		if remaining <= 0 {
+			if s.takeLoginQrcode(session) && session.cancel != nil {
+				session.cancel()
+			}
+			return 0, errors.New("login qrcode expired; retry")
+		}
+		if !s.currentLoginQrcode(session) {
+			return 0, errors.New("login qrcode session changed; retry")
+		}
+		return remaining, nil
+	}
+	remaining, err := check()
+	if err != nil {
+		return nil, err
+	}
+	if session.refresh == nil {
+		return nil, errors.New("login qrcode refresh unavailable; retry")
+	}
+	result := make(chan string, 1)
+	request := xiaohongshu.LoginQrcodeRefreshRequest{Result: result}
+	select {
+	case session.refresh <- request:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-session.done:
+		return nil, errors.New("login qrcode session ended; retry")
+	}
+	var image string
+	select {
+	case image = <-result:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-session.done:
+		return nil, errors.New("login qrcode session ended; retry")
+	}
+	remaining, err = check()
+	if err != nil {
+		return nil, err
+	}
+	if image == "" {
+		return nil, errors.New("login qrcode not visible; retry")
+	}
+	return &LoginQrcodeResponse{Timeout: remaining.String(), Img: image, IsLoggedIn: false}, nil
+}
+
 func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeResponse, error) {
 	s.loginQRMu.Lock()
 	session := s.loginQR
@@ -876,21 +938,16 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 		return nil, errors.New("login qrcode lifecycle is stopping; retry")
 	}
 	if session != nil {
-		remaining := time.Until(session.expiresAt).Round(time.Second)
-		if remaining <= 0 {
-			if s.takeLoginQrcode(session) && session.cancel != nil {
-				session.cancel()
-			}
-			return nil, errors.New("login qrcode expired; retry")
-		}
-		if !s.currentLoginQrcode(session) {
-			return nil, errors.New("login qrcode session changed; retry")
-		}
-		return &LoginQrcodeResponse{Timeout: remaining.String(), Img: session.img, IsLoggedIn: false}, nil
+		return s.reuseLoginQrcode(ctx, session)
 	}
 
 	page, err := s.acquirePageFor(ctx, "login_qrcode")
 	if err != nil {
+		return nil, err
+	}
+
+	if err := prepareLoginQrcodePage(ctx, page.Rod.Context(ctx)); err != nil {
+		s.browserManager.Release(page)
 		return nil, err
 	}
 
@@ -915,6 +972,7 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 		page:       page,
 		cancel:     cancel,
 		done:       make(chan struct{}),
+		refresh:    make(chan xiaohongshu.LoginQrcodeRefreshRequest),
 		generation: generation,
 	}
 	s.loginQRMu.Lock()
@@ -956,7 +1014,7 @@ func (s *XiaohongshuService) waitLoginQrcode(ctx context.Context, session *login
 		}
 	}()
 
-	loggedIn, probeSummary, err := xiaohongshu.NewLogin(session.page).WaitForLoginWithDiagnostics(ctx)
+	loggedIn, probeSummary, err := xiaohongshu.NewLogin(session.page).WaitForLoginWithDiagnosticsAndQrcodeRefresh(ctx, session.refresh)
 	if err != nil {
 		exitReason = loginQrcodeExitReason(ctx, err, probeSummary)
 		return

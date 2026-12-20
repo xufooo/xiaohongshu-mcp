@@ -133,6 +133,14 @@ type LoginProbeSummary struct {
 	Failure          string
 }
 
+type LoginQrcodeRefreshRequest struct {
+	Result chan<- string
+}
+
+type loginQrcodeRefreshState struct {
+	requests <-chan LoginQrcodeRefreshRequest
+}
+
 type loginProbeMode int
 
 const (
@@ -146,10 +154,14 @@ func waitForLoginSurface(ctx context.Context, page *hrod.Page, mode loginProbeMo
 	return waitForLoginSurfaceObserved(ctx, page, mode, nil)
 }
 
-func waitForLoginSurfaceObserved(ctx context.Context, page *hrod.Page, mode loginProbeMode, summary *LoginProbeSummary) (loginSurface, error) {
+func waitForLoginSurfaceObserved(ctx context.Context, page *hrod.Page, mode loginProbeMode, summary *LoginProbeSummary, refreshStates ...*loginQrcodeRefreshState) (loginSurface, error) {
 	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, loginSurfaceWaitTimeout)
 	defer cancel()
+	var refresh *loginQrcodeRefreshState
+	if len(refreshStates) != 0 {
+		refresh = refreshStates[0]
+	}
 	surfaceDeadline, _ := ctx.Deadline()
 	parentDeadline, parentHasDeadline := parentCtx.Deadline()
 	surfaceTimeoutOwnsDeadline := !parentHasDeadline || surfaceDeadline.Before(parentDeadline)
@@ -171,17 +183,79 @@ func waitForLoginSurfaceObserved(ctx context.Context, page *hrod.Page, mode logi
 	const qrProbe = common + `
 		const qr = shown('` + loginQRCodeSelector + `');
 		const userEntry = !!shown(user);
-		if (!wall && !qr) return {user:userEntry, userEntry};
-		const panel = qr ? qr.closest('.login-container, .login-mask') || (qr.parentElement === document.body ? null : qr.parentElement) : wall;
-		const expired = /二维码\s*(?:已)?(?:过期|失效)|刷新二维码|点击刷新(?:二维码)?/.test(panel?.innerText || '');
-		return {guest:true, wall:!!wall, qr:!!qr, userEntry, expired, src:readImage && !expired ? qr?.getAttribute('src')?.trim() || '' : ''};
+		const expiryText = /二维码\s*(?:已)?(?:过期|失效)|刷新\s*二维码/;
+		const refreshText = /点击\s*刷新/;
+		const visibleText = root => {
+			if (!root || root === document.body || root === document.documentElement) return '';
+			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			const visibleTextParent = parent => {
+				let current = parent;
+				while (current) {
+					const style = window.getComputedStyle(current);
+					if (style.visibility === 'hidden' || Number(style.opacity || '1') <= 0) return false;
+					if (style.display !== 'contents') return visibleInCSS(current);
+					current = current.parentElement;
+				}
+				return false;
+			};
+			let text = '', node;
+			while ((node = walker.nextNode())) {
+				const parent = node.parentElement;
+				if (!parent || parent.closest(card) || !visibleTextParent(parent)) continue;
+				const range = document.createRange();
+				range.selectNode(node);
+				if (Array.from(range.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) text += node.nodeValue || '';
+			}
+			return text.replace(/\s+/g, ' ').trim();
+		};
+		const panel = qr
+			? qr.closest('.login-container') || qr.closest('.login-mask') || qr.closest('.login-qrcode:not(img)') || (qr.parentElement !== document.body && qr.parentElement !== document.documentElement ? qr.parentElement : null)
+			: wall;
+		const refreshTextInQrAncestors = () => {
+			let region = qr?.parentElement;
+			while (region && region !== document.body && region !== document.documentElement) {
+				if (region.matches('.login-mask, .login-qrcode:not(img)') && refreshText.test(visibleText(region))) return true;
+				if (region.matches('.login-container')) break;
+				region = region.parentElement;
+			}
+			return false;
+		};
+		const expired = expiryText.test(visibleText(panel)) || refreshTextInQrAncestors();
+		if (!wall && !qr && !expired) return {user:userEntry, userEntry};
+		const src = readImage && !expired ? qr?.getAttribute('src')?.trim() || '' : '';
+		return {guest:true, wall:!!wall, qr:!!qr, userEntry, expired, src};
 	}`
 	probe := qrProbe
 	if mode == loginStatusOnly {
 		probe = statusProbe
 	}
 	for {
-		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard, mode == loginFetchQR || mode == loginCurrentQR)
+		var request *LoginQrcodeRefreshRequest
+		if refresh != nil && mode == loginAwaitScan && refresh.requests != nil {
+			select {
+			case next := <-refresh.requests:
+				request = &next
+			default:
+			}
+		}
+		readImage := mode == loginFetchQR || mode == loginCurrentQR
+		if request != nil {
+			readImage = true
+		}
+		res, err := evalJSDirect(ctx, page, probe, loginReadySelector, SelectorFeedCard, readImage)
+		if request != nil {
+			var image string
+			if err == nil {
+				risk, _ := res.Value.Get("risk").Val().(string)
+				if risk == "" && res.Value.Get("guest").Bool() && !res.Value.Get("user").Bool() && !res.Value.Get("expired").Bool() && res.Value.Get("qr").Bool() {
+					image, _ = res.Value.Get("src").Val().(string)
+				}
+			}
+			select {
+			case request.Result <- image:
+			default:
+			}
+		}
 		if err == nil {
 			if summary != nil {
 				summary.Signal = "no_signal"
@@ -329,6 +403,15 @@ func (a *LoginAction) WaitForLogin(ctx context.Context) (bool, error) {
 }
 
 func (a *LoginAction) WaitForLoginWithDiagnostics(ctx context.Context) (bool, LoginProbeSummary, error) {
+	return a.waitForLoginWithDiagnostics(ctx, nil)
+}
+
+func (a *LoginAction) WaitForLoginWithDiagnosticsAndQrcodeRefresh(ctx context.Context, requests <-chan LoginQrcodeRefreshRequest) (bool, LoginProbeSummary, error) {
+	refresh := &loginQrcodeRefreshState{requests: requests}
+	return a.waitForLoginWithDiagnostics(ctx, refresh)
+}
+
+func (a *LoginAction) waitForLoginWithDiagnostics(ctx context.Context, refresh *loginQrcodeRefreshState) (bool, LoginProbeSummary, error) {
 	summary := LoginProbeSummary{Signal: "no_signal"}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -338,7 +421,7 @@ func (a *LoginAction) WaitForLoginWithDiagnostics(ctx context.Context) (bool, Lo
 		case <-ctx.Done():
 			return false, summary, ctx.Err()
 		case <-ticker.C:
-			state, err := waitForLoginSurfaceObserved(ctx, a.page, loginAwaitScan, &summary)
+			state, err := waitForLoginSurfaceObserved(ctx, a.page, loginAwaitScan, &summary, refresh)
 			if err != nil || state.User {
 				return state.User, summary, err
 			}
