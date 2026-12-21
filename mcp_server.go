@@ -85,6 +85,12 @@ type ListFeedsArgs struct {
 	Cursor    string `json:"cursor,omitempty" jsonschema:"可选，继续滚动时传上次 list_feeds 返回的 cursor"`
 }
 
+type LoadNoteMediaArgs struct {
+	SessionID  string `json:"session_id" jsonschema:"当前页面会话 ID"`
+	NoteID     string `json:"note_id" jsonschema:"open_note 返回的 data.note.note_id"`
+	ImageIndex int    `json:"image_index" jsonschema:"data.note.imageList 中的序号，从 1 开始"`
+}
+
 type SessionDetailArgs struct {
 	SessionID        string `json:"session_id" jsonschema:"浏览会话ID，由start_page返回"`
 	MaxItems         int    `json:"max_items,omitempty" jsonschema:"可选，分批加载每批最多返回数量，默认20，最大50；不传或传0则仅返回当前可见评论"`
@@ -564,7 +570,18 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	logrus.Infof("Registered %d MCP tools", 22)
+	mcp.AddTool(server,
+		&mcp.Tool{
+			Name:        "load_note_media",
+			Description: "按需读取当前已打开图文笔记的指定单张图片，返回 JPEG 图片块。不支持视频；不翻页，继续评论请沿用原 cursor。",
+			Annotations: &mcp.ToolAnnotations{Title: "Load Note Media", ReadOnlyHint: true},
+		},
+		withPanicRecovery("load_note_media", func(ctx context.Context, req *mcp.CallToolRequest, args LoadNoteMediaArgs) (*mcp.CallToolResult, any, error) {
+			return convertToMCPResult(appServer.handleLoadNoteMedia(ctx, args)), nil, nil
+		}),
+	)
+
+	logrus.Infof("Registered %d MCP tools", 24)
 }
 
 // convertToMCPResult 将自定义的 MCPToolResult 转换为官方 SDK 的格式

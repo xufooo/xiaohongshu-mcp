@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -731,6 +732,35 @@ func (s *AppServer) handleSessionOpenNote(ctx context.Context, args SessionOpenN
 		return sessionMCPErrorFromErr("打开笔记失败", fmt.Errorf("%w%s", err, detailVisibilityDiagnosticSuffix(err)), sessionNextStepState(args.SessionID))
 	}
 	return s.sessionToolResult(args.SessionID, "open_note", info)
+}
+
+func (s *AppServer) handleLoadNoteMedia(ctx context.Context, args LoadNoteMediaArgs) *MCPToolResult {
+	return s.handleLoadNoteMediaWith(ctx, args, s.xiaohongshuService.SessionLoadNoteMedia)
+}
+
+func (s *AppServer) handleLoadNoteMediaWith(ctx context.Context, args LoadNoteMediaArgs, load func(context.Context, string, string, int) ([]byte, error)) *MCPToolResult {
+	if strings.TrimSpace(args.SessionID) == "" {
+		return sessionMCPErrorResult("缺少 session_id", sessionNextStepCreateSession())
+	}
+	if strings.TrimSpace(args.NoteID) == "" || args.ImageIndex < 1 {
+		return sessionMCPErrorResult("需要 note_id 和从 1 开始的 image_index", sessionNextStepState(args.SessionID))
+	}
+	data, err := load(ctx, args.SessionID, args.NoteID, args.ImageIndex)
+	if err != nil {
+		return sessionMCPErrorFromErr("图片读取失败", err, sessionNextStepState(args.SessionID))
+	}
+	result := s.sessionToolResult(args.SessionID, "load_note_media", map[string]any{
+		"note_id": args.NoteID, "image_index": args.ImageIndex, "type": "normal",
+	})
+	if ctx.Err() != nil {
+		return sessionMCPErrorFromErr("图片读取取消", ctx.Err(), sessionNextStepState(args.SessionID))
+	}
+	return noteImageResult(result, data)
+}
+
+func noteImageResult(result *MCPToolResult, data []byte) *MCPToolResult {
+	result.Content = append(result.Content, MCPContent{Type: "image", MimeType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(data)})
+	return result
 }
 
 func (s *AppServer) handleSessionDetail(ctx context.Context, args SessionDetailArgs) *MCPToolResult {

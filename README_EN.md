@@ -685,7 +685,7 @@ Usage steps:
 
 - Use MCP Inspector to test connection
 - Test Ping Server functionality to verify connection
-- Check if List Tools returns 13 tools
+- Check if List Tools returns 24 tools
 
 </details>
 
@@ -794,7 +794,9 @@ Image and video publication return `status: "unconfirmed"` with manual verificat
     - `search_scope`: Search scope - `unlimited` | `viewed` | `not viewed` | `followed`
     - `location`: Location - `unlimited` | `same city` | `nearby`
 - `open_note` - Open a note and return first-screen title, content, author, interaction data, first-screen comments and note image URLs (`data.note.imageList[].urlDefault/urlPre`, image-text notes; can be handed to agent vision to understand image content). Supports two mutually exclusive methods: (1) result_ref for search result index or feed_id (can use xsec_token); (2) share_url for official full note URL (www.xiaohongshu.com/explore/{24hex} or /discovery/item/{24hex}) or an xhslink.com/xhslink.cn short link, navigates within current session page. Exactly one of the two methods is required (required: session_id; result_ref or share_url; xsec_token only with result_ref). start_page does not support share_url. Failure does not guarantee page position rollback, but will not commit open/read logical state
+- `load_note_media` - Read one image from the current photo note in `open_note` order as a JPEG content block. Delivery requires the target note, photo-note type, and selected image URL to match live page state. No video support; it does not refresh the page or change the comment cursor. Pass the original cursor to continue comments. (`session_id`, `note_id`, `image_index` ≥ 1; [API](docs/API.md))
 - `get_note_detail` - Read comments of the currently opened note, supports batched loading (required: session_id; optional: max_items, cursor, click_more_replies, reply_limit, scroll_speed)
+- `get_ai_summary` - Read the AI summary on the current search page (required: session_id)
 - `go_back` - Go back to the previous page within the page session (required: session_id)
 - `like_feed` - Like / unlike the current session note (required: session_id; optional: unlike, confirm_token)
 - `favorite_feed` - Favorite / unfavorite the current session note (required: session_id; optional: unfavorite, confirm_token)

@@ -1991,6 +1991,22 @@ func (s *XiaohongshuService) SessionOpenNote(ctx context.Context, id, resultRef,
 	return result, nil
 }
 
+func (s *XiaohongshuService) SessionLoadNoteMedia(ctx context.Context, id, noteID string, index int) ([]byte, error) {
+	return s.sessionLoadNoteMedia(ctx, id, noteID, index, (*xiaohongshu.BrowseSession).LoadNoteMedia)
+}
+
+func (s *XiaohongshuService) sessionLoadNoteMedia(ctx context.Context, id, noteID string, index int, load func(*xiaohongshu.BrowseSession, context.Context, string, int) ([]byte, error)) ([]byte, error) {
+	session, err := s.browseSessions.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := load(session, ctx, noteID, index)
+	if err != nil {
+		s.handleSessionOperationError(ctx, id, session, err)
+	}
+	return data, err
+}
+
 func (s *XiaohongshuService) SessionDetail(ctx context.Context, id string, loadComments bool, pages int) (*xiaohongshu.SessionDetailResponse, error) {
 	session, err := s.browseSessions.Get(id)
 	if err != nil {

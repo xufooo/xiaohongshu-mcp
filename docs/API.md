@@ -10,7 +10,7 @@
 
 ## MCP 工具目录
 
-本期注册以下 22 个真实工具：
+本期注册以下 24 个真实工具：
 
 ```
 check_login_status
@@ -24,7 +24,9 @@ close_page
 list_feeds
 search_feeds
 open_note
+load_note_media
 get_note_detail
+get_ai_summary
 go_back
 like_feed
 favorite_feed
@@ -47,6 +49,10 @@ reply_notification
 - `open_note` 支持两种互斥方式：(1) result_ref传搜索结果index或feed_id（可配合xsec_token）；(2) share_url传官方完整笔记URL(www.xiaohongshu.com/explore/{24hex}或/discovery/item/{24hex})或xhslink.com/xhslink.cn短链，会在当前session page内导航。两种方式恰好传一个，share_url不能与xsec_token同时使用。失败不保证页面位置回退，但不会提交打开/阅读逻辑状态。
 - 通知类工具：`get_unread_count`（只读未读数，不点入口不清未读）、`list_notifications`（进入通知页/切换 tab 读取列表，进入或切换会使对应未读被清除）、`like_notification`/`reply_notification`（仅对 `list_notifications` 中 `mentions` tab 的条目，且需使用其 `notification_ref`）。
 
+`load_note_media` 仅限 MCP：`{"session_id":"当前会话","note_id":"data.note.note_id 的值","image_index":1}`。按 `open_note` 的 `data.note.imageList` 原顺序从 1 计数。目标笔记身份、图文类型及指定序号图片的 URL 必须与页面实时状态一致；缺失或无法确认时拒绝交付。成功返回文本和一个 JPEG ImageContent，需客户端支持图片块。不会刷新页面、恢复原图显示或改变评论游标；继续评论时传入原 cursor。视频不支持，不返回封面。
+
+仅直连 `sns-webpic-qc.xhscdn.com` 公网 IPv4 HTTPS，不带登录凭据或跟随重定向；全局 URL 拦截规则生效或配置代理时拒绝。单次 15 秒上下文，单张 JPEG/PNG 输入最多 4 MiB、600 万像素、边长 49–8192；输出最长边 1280、最多 2 MiB。限制不含浏览器自身流量，不保证打开时零下载。
+
 最小调用链：
 
 ```text
@@ -57,7 +63,7 @@ start_page → search_feeds → open_note(result_ref) → ...
 start_page → open_note(share_url) → ...
 
 通用流程：
-start_page → list_feeds / search_feeds → open_note → get_note_detail / like_feed / favorite_feed / comment_feed → go_back → close_page
+start_page → list_feeds / search_feeds → open_note → [load_note_media] → get_note_detail / like_feed / favorite_feed / comment_feed → go_back → close_page
 
 通知链：
 start_page → get_unread_count / list_notifications → like_notification / reply_notification → go_back → close_page

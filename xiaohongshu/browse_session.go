@@ -3350,6 +3350,9 @@ func (s *BrowseSession) guidanceLocked(query guidanceQuery, results []BrowseSess
 
 	if s.read {
 		available = append(available, "get_note_detail", "like_feed", "favorite_feed", "comment_feed", "reply_comment_in_feed", "go_back")
+		if s.openedNoteContent.Type == "normal" && len(s.openedNoteContent.ImageList) > 0 {
+			available = append(available, "load_note_media")
+		}
 		actions = append(actions,
 			BrowseSessionAction{Ref: "get_note_detail", Tool: "get_note_detail", Label: "继续读取当前笔记评论", FeedID: s.currentFeedID, Requires: "opened"},
 			BrowseSessionAction{Ref: "like_feed", Tool: "like_feed", Label: "点赞当前笔记", FeedID: s.currentFeedID, Requires: "opened", Confirm: true},
@@ -3362,7 +3365,7 @@ func (s *BrowseSession) guidanceLocked(query guidanceQuery, results []BrowseSess
 				Tool:   "get_note_detail",
 				Args:   NextStepArgs(map[string]any{"session_id": s.id}),
 				Reason: "当前笔记已读取首屏",
-				Hint:   "要互动就调用 like_feed/favorite_feed/comment_feed/reply_comment_in_feed（写操作先带 confirm_token 确认，回复评论需先用 get_note_detail 取 comment_id/user_id）；笔记图片内容交给 vision 工具读 data.note.imageList[].urlDefault",
+				Hint:   "要互动就调用 like_feed/favorite_feed/comment_feed/reply_comment_in_feed（写操作先带 confirm_token 确认，回复评论需先用 get_note_detail 取 comment_id/user_id）；图文笔记可用 load_note_media 读取指定图片（image_index 从 1 开始），继续评论请沿用原 cursor",
 			},
 			backStep,
 		)

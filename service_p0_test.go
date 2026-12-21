@@ -259,6 +259,10 @@ func newServiceBrowserFactory(t *testing.T, refreshStarted, refreshRelease, reus
 }
 
 func newServiceBrowserFactoryFixture(t *testing.T, refreshStarted, refreshRelease, reuseStarted, reuseRelease chan struct{}, serveBrowseHome bool, profileDirs ...string) browser.BrowserFactory {
+	return newServiceBrowserFactoryFixtureWithDetailHTML(t, refreshStarted, refreshRelease, reuseStarted, reuseRelease, serveBrowseHome, "", profileDirs...)
+}
+
+func newServiceBrowserFactoryFixtureWithDetailHTML(t *testing.T, refreshStarted, refreshRelease, reuseStarted, reuseRelease chan struct{}, serveBrowseHome bool, detailHTML string, profileDirs ...string) browser.BrowserFactory {
 	t.Helper()
 	profileDir := ""
 	if len(profileDirs) > 0 {
@@ -362,6 +366,10 @@ func newServiceBrowserFactoryFixture(t *testing.T, refreshStarted, refreshReleas
 		}
 		if strings.Contains(r.URL.Path, "search_result") {
 			_, _ = w.Write([]byte(serviceCommentHTML(serviceCommentFeedID, true)))
+			return
+		}
+		if detailHTML != "" {
+			_, _ = w.Write([]byte(strings.ReplaceAll(detailHTML, "{{feedID}}", serviceCommentFeedID)))
 			return
 		}
 		_, _ = w.Write([]byte(serviceCommentHTML(serviceCommentFeedID, false)))
