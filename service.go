@@ -707,12 +707,33 @@ func limitLoginCovers(page proto.Client) error {
 	return (proto.NetworkSetBlockedURLs{Urls: []string{"*://sns-webpic-*.xhscdn.com/*"}}).Call(page)
 }
 
-func limitBrowseSessionVideos(ctx context.Context, page proto.Client) error {
+func limitBrowseSessionMedia(ctx context.Context, page proto.Client) error {
 	if !configs.LowResourceProfile() {
 		return nil
 	}
 	if _, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS"); configured {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	videos, err := configs.BrowseVideoHosts()
+	if err != nil {
+		return err
+	}
+	images, err := configs.BrowseImageHosts()
+	if err != nil {
+		return err
+	}
+	if len(videos) == 0 && len(images) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(videos)*2+len(images))
+	for _, host := range videos {
+		urls = append(urls, "https://"+host+"/*.mp4", "https://"+host+"/*.mp4?*")
+	}
+	for _, host := range images {
+		urls = append(urls, "https://"+host+"/*")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -723,10 +744,7 @@ func limitBrowseSessionVideos(ctx context.Context, page proto.Client) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return (proto.NetworkSetBlockedURLs{Urls: []string{
-		"https://sns-video-v4.xhscdn.com/*.mp4",
-		"https://sns-video-v4.xhscdn.com/*.mp4?*",
-	}}).Call(page)
+	return (proto.NetworkSetBlockedURLs{Urls: urls}).Call(page)
 }
 
 func prepareLoginPage(ctx context.Context, page proto.Client) error {
@@ -1637,8 +1655,8 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 		return nil, err
 	}
 
-	if err := limitBrowseSessionVideos(ctx, page.Rod.Context(ctx)); err != nil && ctx.Err() == nil {
-		logrus.WithError(err).Warn("browse session MP4 filtering unavailable")
+	if err := limitBrowseSessionMedia(ctx, page.Rod.Context(ctx)); err != nil && ctx.Err() == nil {
+		logrus.WithError(err).Warn("browse session media filtering unavailable")
 	}
 	if err := ctx.Err(); err != nil {
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)

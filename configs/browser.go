@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"errors"
 	"os"
 	"runtime"
 	"strconv"
@@ -204,6 +205,60 @@ func BrowserBlockedURLPatterns() []string {
 		return patterns
 	}
 	return nil
+}
+
+func BrowseVideoHosts() ([]string, error) {
+	return browseHosts("XHS_BROWSE_VIDEO_HOSTS", []string{"sns-video-v4.xhscdn.com", "sns-video-v6.xhscdn.com"})
+}
+
+func BrowseImageHosts() ([]string, error) {
+	return browseHosts("XHS_BROWSE_IMAGE_HOSTS", nil)
+}
+
+func browseHosts(key string, defaults []string) ([]string, error) {
+	raw, configured := os.LookupEnv(key)
+	if !configured {
+		return defaults, nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "-" {
+		return nil, nil
+	}
+	hosts := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		host := strings.ToLower(strings.TrimSpace(part))
+		if host == "" {
+			continue
+		}
+		if !validBrowseHost(host) {
+			return nil, errors.New("invalid " + key + " host")
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	return hosts, nil
+}
+
+func validBrowseHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // defaultIdentityCheckInterval 身份指纹采集的默认节流间隔。

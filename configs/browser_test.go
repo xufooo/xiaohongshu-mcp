@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -78,6 +79,65 @@ func TestBrowserBlockedURLPatterns(t *testing.T) {
 	t.Setenv("XHS_LOW_RESOURCE", "0")
 	if got := BrowserBlockedURLPatterns(); got != nil {
 		t.Fatalf("非低资源档不应默认拦截，got %v", got)
+	}
+}
+
+func TestBrowseImageHosts(t *testing.T) {
+	t.Setenv("XHS_BROWSE_IMAGE_HOSTS", "")
+	if err := os.Unsetenv("XHS_BROWSE_IMAGE_HOSTS"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := BrowseImageHosts(); err != nil || len(got) != 0 {
+		t.Fatalf("default image hosts = %v, err=%v", got, err)
+	}
+	t.Setenv("XHS_BROWSE_IMAGE_HOSTS", " IMG.example, img.example ")
+	if got, err := BrowseImageHosts(); err != nil || len(got) != 1 || got[0] != "img.example" {
+		t.Fatalf("image hosts = %v, err=%v", got, err)
+	}
+}
+
+func TestBrowseVideoHosts(t *testing.T) {
+	previous, configured := os.LookupEnv("XHS_BROWSE_VIDEO_HOSTS")
+	t.Cleanup(func() {
+		if configured {
+			_ = os.Setenv("XHS_BROWSE_VIDEO_HOSTS", previous)
+		} else {
+			_ = os.Unsetenv("XHS_BROWSE_VIDEO_HOSTS")
+		}
+	})
+	if err := os.Unsetenv("XHS_BROWSE_VIDEO_HOSTS"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := BrowseVideoHosts()
+	want := []string{"sns-video-v4.xhscdn.com", "sns-video-v6.xhscdn.com"}
+	if err != nil || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("default hosts = %v, err=%v", got, err)
+	}
+
+	t.Setenv("XHS_BROWSE_VIDEO_HOSTS", " SNS-VIDEO-V4.XHSCdn.com, custom.example, sns-video-v4.xhscdn.com ")
+	got, err = BrowseVideoHosts()
+	want = []string{"sns-video-v4.xhscdn.com", "custom.example"}
+	if err != nil || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("custom hosts = %v, err=%v", got, err)
+	}
+
+	for _, raw := range []string{"", "  ", "-", ", ,"} {
+		t.Setenv("XHS_BROWSE_VIDEO_HOSTS", raw)
+		got, err := BrowseVideoHosts()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("disabled hosts %q = %v, err=%v", raw, got, err)
+		}
+	}
+
+	for _, raw := range []string{
+		"*.xhscdn.com", "https://video.example", "video.example:443", "video.example/path",
+		"video.example?x", "video_example.test", "-video.example", "video-.example",
+		"video..example", "例子.测试",
+	} {
+		t.Setenv("XHS_BROWSE_VIDEO_HOSTS", raw)
+		if got, err := BrowseVideoHosts(); err == nil || got != nil {
+			t.Fatalf("invalid host %q accepted: hosts=%v err=%v", raw, got, err)
+		}
 	}
 }
 

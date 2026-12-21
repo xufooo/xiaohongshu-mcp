@@ -479,6 +479,19 @@ go run .
 go run . -headless=false
 ```
 
+**低资源浏览会话的媒体拦截（可选）**：
+
+- `XHS_BROWSE_VIDEO_HOSTS` 默认拦截 `sns-video-v4.xhscdn.com` 和 `sns-video-v6.xhscdn.com` 的 HTTPS MP4 请求，包括带查询参数的地址。
+- `XHS_BROWSE_IMAGE_HOSTS` 默认关闭。启用后拦截指定主机的所有 HTTPS 请求，不限图片。封面与正文图可能共用 `sns-webpic-qc.xhscdn.com`，请谨慎配置。
+
+两项均使用逗号分隔的精确主机名，忽略大小写、首尾空格和重复项。自定义名单替换对应默认值，空值或 `-` 关闭该类拦截。任一名单含通配符、URL、端口或路径等非法项时，两类规则均不下发。显式设置 `XHS_BROWSER_BLOCK_URLS`（包括空值和 `-`）优先于两项名单。规则仅在新建低资源浏览会话时合并下发一次。
+
+以下示例保留默认视频名单，另拦截头像主机：
+
+```bash
+XHS_BROWSE_IMAGE_HOSTS=sns-avatar-qc.xhscdn.com ./xiaohongshu-mcp-linux-arm64
+```
+
 **配置代理（可选）**：
 
 如果需要通过代理访问，可以设置 `XHS_PROXY` 环境变量：
