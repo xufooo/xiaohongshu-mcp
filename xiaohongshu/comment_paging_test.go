@@ -934,6 +934,102 @@ func TestExtractCommentsPageIdentityBinding(t *testing.T) {
 	}
 }
 
+func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
+	page := newRealCommentPagingPage(t)
+	evalIdentity := func() string {
+		t.Helper()
+		result, err := page.Rod.Eval(`(feedID) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+`return String(detailRootContentMatched(feedID));}`, "feed-1")
+		if err != nil || result == nil {
+			t.Fatalf("话题身份绑定探针执行失败: %v", err)
+		}
+		return result.Value.Str()
+	}
+	if got := evalIdentity(); got != "true" {
+		t.Fatalf("普通正文原有前缀匹配应保持通过: %s", got)
+	}
+	topicDescription := func(tags []string) string {
+		parts := make([]string, len(tags))
+		for i, tag := range tags {
+			parts[i] = tag + "[话题]#"
+		}
+		return strings.Join(parts, " ")
+	}
+	tenTopics := []string{"#话题一", "#话题二", "#话题三", "#话题四", "#话题五", "#话题六", "#话题七", "#话题八", "#话题九", "#话题十"}
+	tests := []struct {
+		name         string
+		stateDesc    string
+		tags         []string
+		extraText    string
+		hiddenIndex  int
+		commentIndex int
+		want         bool
+	}{
+		{name: "十个话题及多种空白", stateDesc: strings.Join([]string{"#话题一[话题]#", "#话题二[话题]#", "#话题三[话题]#", "#话题四[话题]#", "#话题五[话题]#", "#话题六[话题]#", "#话题七[话题]#", "#话题八[话题]#", "#话题九[话题]#", "#话题十[话题]#"}, "\n	  "), tags: tenTopics, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "单话题", stateDesc: topicDescription([]string{"#单个"}), tags: []string{"#单个"}, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "重复话题", stateDesc: topicDescription([]string{"#重复", "#重复"}), tags: []string{"#重复", "#重复"}, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "state话题缺项", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#一个"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "DOM话题多项", stateDesc: topicDescription([]string{"#一个"}), tags: []string{"#一个", "#两个"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "话题换序", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#两个", "#一个"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "话题被替换", stateDesc: topicDescription([]string{"#话题"}), tags: []string{"#话题替换"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "相似前缀不能匹配", stateDesc: topicDescription([]string{"#话题"}), tags: []string{"#话题扩展"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "没有话题链接", stateDesc: topicDescription([]string{"#话题"}), tags: []string{}, extraText: "#话题", hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "隐藏话题链接", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#一个", "#两个"}, hiddenIndex: 1, commentIndex: -1, want: false},
+		{name: "评论区话题诱饵", stateDesc: topicDescription([]string{"#话题"}), tags: []string{"#话题"}, hiddenIndex: -1, commentIndex: 0, want: false},
+		{name: "话题外混入正文", stateDesc: topicDescription([]string{"#话题"}), tags: []string{"#话题"}, extraText: " 普通正文", hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "异常话题标记", stateDesc: "#话题[话题]", tags: []string{"#话题"}, hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "异常话题名称", stateDesc: topicDescription([]string{"#异常[标签]"}), tags: []string{"#异常[标签]"}, hiddenIndex: -1, commentIndex: -1, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stateJSON, err := json.Marshal(tt.stateDesc)
+			if err != nil {
+				t.Fatalf("编码 state 描述: %v", err)
+			}
+			tagsJSON, err := json.Marshal(tt.tags)
+			if err != nil {
+				t.Fatalf("编码 DOM 话题: %v", err)
+			}
+			extraJSON, err := json.Marshal(tt.extraText)
+			if err != nil {
+				t.Fatalf("编码 DOM 正文: %v", err)
+			}
+			mutation := `() => {
+				const root = Array.from(document.querySelectorAll(".note-detail-mask")).find((el) => {
+					const rect = el.getBoundingClientRect();
+					return rect.width > 0 && rect.height > 0;
+				});
+				const desc = root.querySelector("#detail-desc");
+				const tags = ` + string(tagsJSON) + `;
+				desc.replaceChildren();
+				for (let i = 0; i < tags.length; i++) {
+					const link = document.createElement("a");
+					link.className = "tag";
+					link.textContent = tags[i];
+					if (i === ` + strconv.Itoa(tt.hiddenIndex) + `) link.style.display = "none";
+					if (i === ` + strconv.Itoa(tt.commentIndex) + `) {
+						const comment = document.createElement("div");
+						comment.className = "parent-comment";
+						comment.appendChild(link);
+						desc.appendChild(comment);
+					} else {
+						desc.appendChild(link);
+					}
+					if (i + 1 < tags.length) desc.appendChild(document.createTextNode(" "));
+				}
+				desc.appendChild(document.createTextNode(` + string(extraJSON) + `));
+				window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.desc = ` + string(stateJSON) + `;
+			}`
+			if _, err := page.Rod.Eval(mutation); err != nil {
+				t.Fatalf("构造话题 fixture 失败: %v", err)
+			}
+			got := evalIdentity() == "true"
+			if got != tt.want {
+				t.Fatalf("话题内容绑定 = %v, 期望 %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestExtractCommentsPageExecutesPaginationJS(t *testing.T) {
 	page := newOfficialURLCommentPagingPage(t, "feed-1")
 	if _, err := page.Rod.Eval(`() => {

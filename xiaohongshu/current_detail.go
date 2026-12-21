@@ -156,6 +156,20 @@ const xhsProbeFeedMatchJS = `
 				} catch (_) {}
 				return out;
 			};
+			const topicDescMatches = (root, stateDesc, rootDesc) => {
+				if (!stateDesc.startsWith("#") || !stateDesc.endsWith("[话题]#")) return false;
+				const desc = root.querySelector("#detail-desc");
+				if (!desc || cleanText(desc.innerText) !== rootDesc) return false;
+				const links = Array.from(desc.querySelectorAll("a.tag"));
+				if (!links.length || links.some((a) =>
+					!visibleWithSize(a, 0) ||
+					a.closest(".comments-container, .comments-el, .parent-comment, .comment-item")
+				)) return false;
+				const tags = links.map((a) => cleanText(a.innerText));
+				return tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag)) &&
+					tags.join(" ") === rootDesc &&
+					tags.map((tag) => tag + "[话题]#").join(" ") === stateDesc;
+			};
 			const detailRootContentMatched = (fid) => {
 				if (!fid) return false;
 				try {
@@ -185,7 +199,7 @@ const xhsProbeFeedMatchJS = `
 					if (stateDesc) {
 						const rootDesc = rootTextBySelectors(root, ["#detail-desc", ".note-content .desc", ".note-text"]);
 						if (!rootDesc) return false;
-						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc))) return false;
+						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return false;
 					}
 					const stateImages = stateImageUrlsOf(note);
 					if (stateImages.length > 0) {
