@@ -906,7 +906,7 @@ Pi 3B 可先执行 `PORT=18160 ./scripts/pi-calibrate.sh /path/to/xiaohongshu-mc
     - `search_scope`: 搜索范围 - `不限` | `已看过` | `未看过` | `已关注`
     - `location`: 位置距离 - `不限` | `同城` | `附近`
 - `open_note` - 打开笔记并返回首屏标题、正文、作者、互动数据、首屏评论及笔记图片 URL（`data.note.imageList[].urlDefault/urlPre`，图文笔记；可交给 agent vision 理解图片内容）。支持两种互斥方式：(1) result_ref传搜索结果index或feed_id（可配合xsec_token）；(2) share_url传官方完整笔记URL(www.xiaohongshu.com/explore/{24位hex}或/discovery/item/{24位hex})或xhslink.com/xhslink.cn短链，会在当前session page内导航。两种方式恰好传一个（必需：session_id；result_ref与share_url二选一；xsec_token仅与result_ref配合使用）。start_page不支持share_url。失败不保证页面位置回退，但不会提交打开/阅读逻辑状态
-- `load_note_media` - 按 `open_note` 的图片顺序读取当前图文笔记单张图片，返回 JPEG 图片块；仅当目标笔记、图文类型及所选图片 URL 与页面实时状态一致时交付；不支持视频，不刷新页面或改变评论 cursor，继续评论时传入原 cursor。 (`session_id`, `note_id`, `image_index` ≥ 1; [API](docs/API.md))
+- `load_note_media` - 按 `open_note` 的图片顺序读取当前图文笔记单张图片，返回 JPEG 图片块；仅当目标笔记、图文类型及所选图片 URL 与页面实时状态一致时交付；指定 CDN 的 HTTP state URL 仅在下载边界单向升级为 HTTPS，身份核对仍使用原始 URL；不支持视频，不刷新页面或改变评论 cursor，继续评论时传入原 cursor。 (`session_id`, `note_id`, `image_index` ≥ 1; [API](docs/API.md))
 - `get_note_detail` - 读取当前已打开笔记的评论，支持分批加载（必需：session_id；可选：max_items, cursor, click_more_replies, reply_limit, scroll_speed）
 - `get_ai_summary` - 读取当前搜索页的 AI 总结（问点点 / AI 搜索答案；必需：session_id）
 - `go_back` - 在页面会话内后退到上一页（必需：session_id）

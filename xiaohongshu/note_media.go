@@ -3,6 +3,7 @@ package xiaohongshu
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -64,7 +65,14 @@ func (s *BrowseSession) loadNoteMedia(ctx context.Context, id string, index int,
 		}
 		return live.Value.Str(), nil
 	}, func() ([]byte, error) {
-		return download(op, raw)
+		downloadURL := raw
+		if strings.HasPrefix(raw, "http://"+noteImageHost+"/") {
+			downloadURL = "https://" + strings.TrimPrefix(raw, "http://")
+		}
+		if !trustedNoteImage(downloadURL) {
+			return nil, errors.New("图片来源不受支持")
+		}
+		return download(op, downloadURL)
 	})
 }
 

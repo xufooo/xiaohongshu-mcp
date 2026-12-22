@@ -109,6 +109,66 @@ func TestLoadNoteMediaSecondImageSuccess(t *testing.T) {
 	}
 }
 
+func TestLoadNoteMediaHTTPStateURLUpgrade(t *testing.T) {
+	const feedID = "feed-1"
+	const rawURL = "http://sns-webpic-qc.xhscdn.com/b?token=two"
+	const secureURL = "https://sns-webpic-qc.xhscdn.com/b?token=two"
+	identity := runtimeEvaluateStringResponse(t, `{"url":"https://www.xiaohongshu.com/explore/feed-1","url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true}`)
+	valid := noteImagePNG(t, 80, 64, color.RGBA{B: 220, A: 255})
+	for _, tc := range []struct {
+		name       string
+		before     string
+		after      string
+		wantCalls  int
+		wantResult bool
+	}{
+		{name: "原始地址前后复核", before: rawURL, after: rawURL, wantCalls: 1, wantResult: true},
+		{name: "下载前协议变化", before: secureURL, after: secureURL},
+		{name: "下载后协议变化", before: rawURL, after: secureURL, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setNoteImageTestEnvironment(t)
+			client := &currentPageURLCDPClient{runtimeResponses: [][]byte{
+				identity,
+				runtimeEvaluateStringResponse(t, tc.before),
+				identity,
+				runtimeEvaluateStringResponse(t, tc.after),
+			}}
+			session := newReadyMediaSession(t, client, feedID)
+			session.openedNoteContent.ImageList[1].URLDefault = rawURL
+			var requested []string
+			bodyClosed := make(chan struct{})
+			data, err := session.loadNoteMedia(context.Background(), feedID, 2, func(ctx context.Context, raw string) ([]byte, error) {
+				return downloadNoteImageWith(ctx, raw, func(req *http.Request) (*http.Response, error) {
+					requested = append(requested, req.URL.String())
+					if req.URL.String() != secureURL {
+						return nil, errors.New("unexpected image URL")
+					}
+					return noteImageResponse(valid, bodyClosed), nil
+				})
+			})
+			if len(requested) != tc.wantCalls {
+				t.Fatalf("下载请求次数错误: got=%v want=%d", requested, tc.wantCalls)
+			}
+			if tc.wantCalls == 1 && (len(requested) != 1 || requested[0] != secureURL) {
+				t.Fatalf("只能请求对应 HTTPS 原串: %v", requested)
+			}
+			if tc.wantResult {
+				if err != nil || len(data) == 0 {
+					t.Fatalf("原始 state URL 前后不变时应返回图片: bytes=%d err=%v", len(data), err)
+				}
+				select {
+				case <-bodyClosed:
+				case <-time.After(time.Second):
+					t.Fatal("成功响应 Body 未关闭")
+				}
+			} else if err == nil || data != nil {
+				t.Fatalf("原始 state URL 改变时不得返回图片: bytes=%d err=%v", len(data), err)
+			}
+		})
+	}
+}
+
 func TestLoadNoteMediaCancellationAndRecheckClose(t *testing.T) {
 	const feedID = "feed-1"
 	const imageB = "https://sns-webpic-qc.xhscdn.com/b"

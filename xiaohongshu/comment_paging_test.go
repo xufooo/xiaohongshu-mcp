@@ -1043,6 +1043,92 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 	}
 }
 
+func TestDetailMediaStrictHTTPUpgrade(t *testing.T) {
+	page := newRealCommentPagingPage(t)
+	evalMatch := func(stateURLs, rootURLs []string, fallbackIndex int) string {
+		t.Helper()
+		stateJSON, err := json.Marshal(stateURLs)
+		if err != nil {
+			t.Fatalf("编码 state 图片 URL: %v", err)
+		}
+		rootJSON, err := json.Marshal(rootURLs)
+		if err != nil {
+			t.Fatalf("编码 DOM 图片 URL: %v", err)
+		}
+		mutation := `() => {
+			const root = Array.from(document.querySelectorAll(".note-detail-mask")).find((el) => {
+				const rect = el.getBoundingClientRect();
+				return rect.width > 0 && rect.height > 0;
+			});
+			const stateURLs = ` + string(stateJSON) + `;
+			const rootURLs = ` + string(rootJSON) + `;
+			window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.imageList = stateURLs.map((urlDefault) => ({urlDefault}));
+			const swiper = root.querySelector(".swiper");
+			swiper.replaceChildren();
+			rootURLs.forEach((url, index) => {
+				const img = document.createElement("img");
+				Object.defineProperty(img, "currentSrc", {
+					configurable: true,
+					get: () => index === ` + strconv.Itoa(fallbackIndex) + ` ? "" : url,
+				});
+				img.getAttribute = (name) => name === "src" ? url : null;
+				swiper.appendChild(img);
+			});
+		}`
+		if _, err := page.Rod.Eval(mutation); err != nil {
+			t.Fatalf("构造详情媒体 fixture: %v", err)
+		}
+		result, err := page.Rod.Eval(`(feedID) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+`return String(detailRootContentMatched(feedID));}`, "feed-1")
+		if err != nil || result == nil {
+			t.Fatalf("执行详情媒体探针: %v", err)
+		}
+		return result.Value.Str()
+	}
+
+	const rawPrefix = "http://sns-webpic-qc.xhscdn.com/"
+	const securePrefix = "https://sns-webpic-qc.xhscdn.com/"
+	stateURLs := []string{
+		rawPrefix + "image/1?token=one",
+		rawPrefix + "image/2?token=two",
+		rawPrefix + "image/3?token=three",
+		rawPrefix + "image/4?token=four",
+		rawPrefix + "image/5?token=five",
+	}
+	rootURLs := make([]string, len(stateURLs))
+	for i, raw := range stateURLs {
+		rootURLs[i] = securePrefix + strings.TrimPrefix(raw, rawPrefix)
+	}
+	if got := evalMatch(stateURLs, rootURLs, -1); got != "true" {
+		t.Fatalf("五张指定主机图片的精确 HTTPS 升级应匹配: %s", got)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		state string
+		root  string
+	}{
+		{name: "路径变化", state: rawPrefix + "image/2?token=two", root: securePrefix + "image/other?token=two"},
+		{name: "查询参数变化", state: rawPrefix + "image/2?token=two", root: securePrefix + "image/2?token=changed"},
+		{name: "反向升级", state: securePrefix + "image/2?token=two", root: rawPrefix + "image/2?token=two"},
+		{name: "其他主机", state: rawPrefix + "image/2?token=two", root: "https://other.example/image/2?token=two"},
+		{name: "伪造后缀", state: rawPrefix + "image/2?token=two", root: "https://sns-webpic-qc.xhscdn.com.evil/image/2?token=two"},
+		{name: "端口", state: rawPrefix + "image/2?token=two", root: "https://sns-webpic-qc.xhscdn.com:443/image/2?token=two"},
+		{name: "userinfo", state: rawPrefix + "image/2?token=two", root: "https://user@sns-webpic-qc.xhscdn.com/image/2?token=two"},
+		{name: "state 伪造后缀", state: "http://sns-webpic-qc.xhscdn.com.evil/image/2?token=two", root: "https://sns-webpic-qc.xhscdn.com.evil/image/2?token=two"},
+		{name: "state 端口", state: "http://sns-webpic-qc.xhscdn.com:8080/image/2?token=two", root: "https://sns-webpic-qc.xhscdn.com:8080/image/2?token=two"},
+		{name: "state userinfo", state: "http://user@sns-webpic-qc.xhscdn.com/image/2?token=two", root: "https://user@sns-webpic-qc.xhscdn.com/image/2?token=two"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evalMatch([]string{tc.state}, []string{tc.root}, -1); got != "false" {
+				t.Fatalf("不合规媒体 URL 不应匹配: %s", got)
+			}
+		})
+	}
+	if got := evalMatch([]string{rawPrefix + "image/2?token=two"}, []string{securePrefix + "image/2?token=changed"}, 0); got != "false" {
+		t.Fatalf("currentSrc 为空时，getAttribute(src) 的不同查询参数仍须拒绝: %s", got)
+	}
+}
+
 func TestExtractCommentsPageExecutesPaginationJS(t *testing.T) {
 	page := newOfficialURLCommentPagingPage(t, "feed-1")
 	if _, err := page.Rod.Eval(`() => {

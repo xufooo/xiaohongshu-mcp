@@ -236,6 +236,8 @@ const xhsProbeFeedMatchJS = `
 								if (src === su || String(su).split("?")[0].split("#")[0] === src.split("?")[0].split("#")[0]) { one = true; break; }
 								const srcText = String(src);
 								const stateText = String(su);
+								const legacyImagePrefix = "http://sns-webpic-qc.xhscdn.com/";
+								if (stateText.startsWith(legacyImagePrefix) && srcText === "https://" + stateText.slice("http://".length)) { one = true; break; }
 								const srcScheme = srcText.match(/^https?:\/\//)?.[0] || "";
 								const stateScheme = stateText.match(/^https?:\/\//)?.[0] || "";
 								if (srcScheme && stateScheme && srcScheme !== stateScheme && detailMediaURLWithoutScheme(srcText) === detailMediaURLWithoutScheme(stateText)) schemeOnly = true;
