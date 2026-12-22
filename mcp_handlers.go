@@ -641,13 +641,34 @@ func (s *AppServer) handleSessionSearch(ctx context.Context, args SessionSearchA
 }
 
 func detailVisibilityDiagnosticSuffix(err error) string {
-	var visibilityErr *xiaohongshu.DetailVisibilityError
-	if errors.As(err, &visibilityErr) && visibilityErr != nil {
-		if diagnostic := visibilityErr.Diagnostic(); diagnostic != "" {
-			return "（" + diagnostic + "）"
+	diagnostics := make([]string, 0, 2)
+	walkErrorChain(err, func(current error) {
+		if visibilityErr, ok := current.(*xiaohongshu.DetailVisibilityError); ok {
+			if diagnostic := visibilityErr.Diagnostic(); diagnostic != "" {
+				diagnostics = append(diagnostics, diagnostic)
+			}
 		}
+	})
+	if len(diagnostics) > 0 {
+		return "（" + strings.Join(diagnostics, "；") + "）"
 	}
 	return ""
+}
+
+func walkErrorChain(err error, visit func(error)) {
+	if err == nil {
+		return
+	}
+	visit(err)
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			walkErrorChain(child, visit)
+		}
+		return
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		walkErrorChain(wrapped.Unwrap(), visit)
+	}
 }
 
 func shareURLOpenErrorStage(err error) string {

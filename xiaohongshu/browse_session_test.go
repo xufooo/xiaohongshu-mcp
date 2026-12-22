@@ -2555,7 +2555,7 @@ func TestCurrentDetailProbeErrorCategories(t *testing.T) {
 
 func TestCurrentDetailProbeRuntimeEvaluateResponseHandling(t *testing.T) {
 	wantTransportErr := errors.New("transport failure")
-	validJSON := `{"url":"https://www.xiaohongshu.com/explore/feed-1","url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true}`
+	validJSON := `{"url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true,"reject":"none","media_mismatch":"unknown"}`
 	tests := []struct {
 		name          string
 		response      []byte
@@ -2588,11 +2588,12 @@ func TestCurrentDetailProbeRuntimeEvaluateResponseHandling(t *testing.T) {
 			name:     "success",
 			response: runtimeEvaluateStringResponse(t, validJSON),
 			wantProbe: &currentFeedDetailProbe{
-				URL:                       "https://www.xiaohongshu.com/explore/feed-1",
 				URLMatched:                true,
 				VisibleDetailCount:        1,
 				VisibleMatchedDetailCount: 1,
 				StateMatched:              true,
+				Reject:                    "none",
+				MediaMismatch:             "unknown",
 			},
 		},
 	}
@@ -2624,7 +2625,7 @@ func TestCurrentDetailProbeRuntimeEvaluateResponseHandling(t *testing.T) {
 }
 
 func TestCurrentDetailProbeRuntimeEvaluateRequest(t *testing.T) {
-	validJSON := `{"url":"https://www.xiaohongshu.com/explore/feed-1","url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true}`
+	validJSON := `{"url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true,"reject":"none","media_mismatch":"unknown"}`
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := &currentPageURLCDPClient{response: runtimeEvaluateStringResponse(t, validJSON)}
@@ -2639,6 +2640,9 @@ func TestCurrentDetailProbeRuntimeEvaluateRequest(t *testing.T) {
 	}
 	if request.Expression == "" {
 		t.Fatal("Runtime.evaluate expression 不应为空")
+	}
+	if strings.Contains(request.Expression, "url: location.href") || !strings.Contains(request.Expression, "reject: detailRejectReason") {
+		t.Fatal("同次 evaluate 应只返回脱敏拒绝分类，不返回原始 URL")
 	}
 	if !request.ReturnByValue || !request.AwaitPromise {
 		t.Fatalf("Runtime.evaluate 应设置 ReturnByValue/AwaitPromise: %#v", request)
@@ -3182,6 +3186,40 @@ func TestDetailVisibilityDiagnosticDoesNotExposeRawProbeError(t *testing.T) {
 	for _, secret := range []string{"https://www.xiaohongshu.com/explore/secret-note", "secret-note", "secret-token", "Runtime.evaluate"} {
 		if strings.Contains(diagnostic, secret) {
 			t.Fatalf("诊断泄露敏感内容 %q: %q", secret, diagnostic)
+		}
+	}
+}
+
+func TestDetailVisibilityWaitDiagnosticPreservesPhaseAndLastSample(t *testing.T) {
+	sample := currentFeedDetailProbe{
+		URLMatched:                false,
+		VisibleDetailCount:        1,
+		VisibleMatchedDetailCount: 0,
+		StateMatched:              true,
+		Reject:                    "media",
+		MediaMismatch:             "scheme_only",
+	}
+	primaryErr := newDetailVisibilityWaitError("primary", "transient_error", errCurrentDetailEvalTimeout, 3, 2, &sample)
+	var primary *DetailVisibilityError
+	if !errors.As(primaryErr, &primary) {
+		t.Fatalf("主等待错误类型 = %T", primaryErr)
+	}
+	diagnostic := primary.Diagnostic()
+	for _, expected := range []string{"phase=primary", "probe_terminal=transient_error", "probe_error=eval_timeout", "probes=3", "valid_samples=2", "last_valid_sample=present", "last_reject=media", "media_mismatch=scheme_only"} {
+		if !strings.Contains(diagnostic, expected) {
+			t.Fatalf("诊断缺少 %q: %q", expected, diagnostic)
+		}
+	}
+
+	recoveryErr := newDetailVisibilityWaitError("recovery", "transient_error", errCurrentDetailEvalTimeout, 2, 0, nil)
+	var recovery *DetailVisibilityError
+	if !errors.As(recoveryErr, &recovery) {
+		t.Fatalf("恢复错误类型 = %T", recoveryErr)
+	}
+	recoveryDiagnostic := recovery.Diagnostic()
+	for _, expected := range []string{"phase=recovery", "valid_samples=0", "last_valid_sample=none"} {
+		if !strings.Contains(recoveryDiagnostic, expected) {
+			t.Fatalf("无样本诊断缺少 %q: %q", expected, recoveryDiagnostic)
 		}
 	}
 }
@@ -3802,23 +3840,79 @@ func TestFeedDetailRecoveryBudgetStopsWhenExhausted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), feedDetailRecoveryBudget)
 	defer cancel()
 	started := time.Now()
-	err := waitFeedDetailVisibleWithMatcher(
+	last := currentFeedDetailProbe{URLMatched: true, VisibleDetailCount: 2, VisibleMatchedDetailCount: 1, Reject: "state_id"}
+	sleepCause := errors.New("sleep cause")
+	err := waitFeedDetailVisibleWithMatcherPhase(
 		ctx, "feed-1", func() error { return nil },
-		func(probeCtx context.Context) (currentFeedDetailProbe, error) {
-			<-probeCtx.Done()
-			return currentFeedDetailProbe{}, probeCtx.Err()
-		},
+		func(context.Context) (currentFeedDetailProbe, error) { return last, nil },
 		func(sleepCtx context.Context, _, _ time.Duration) error {
 			<-sleepCtx.Done()
-			return sleepCtx.Err()
+			return errors.Join(sleepCtx.Err(), sleepCause)
 		},
 		recoveredFeedDetailMatched,
+		"recovery",
 	)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("exhausted recovery budget should return deadline error: %v", err)
 	}
+	if !errors.Is(err, sleepCause) {
+		t.Fatalf("deadline exit should retain the original sleep error chain: %v", err)
+	}
+	var visibilityErr *DetailVisibilityError
+	if !errors.As(err, &visibilityErr) {
+		t.Fatalf("deadline exit should retain visibility summary: %T", err)
+	}
+	diagnostic := visibilityErr.Diagnostic()
+	for _, expected := range []string{
+		"phase=recovery", "probe_terminal=transient_error", "probe_error=attempt_context_deadline",
+		"probes=1", "valid_samples=1", "url_matched=unknown", "visible_detail_count=unknown",
+		"visible_matched_detail_count=unknown", "state_matched=unknown", "last_valid_sample=present",
+		"last_valid_url_matched=true", "last_valid_visible_count=many", "last_reject=state_id",
+	} {
+		if !strings.Contains(diagnostic, expected) {
+			t.Fatalf("deadline diagnostic missing %q: %q", expected, diagnostic)
+		}
+	}
 	if elapsed := time.Since(started); elapsed < feedDetailRecoveryBudget || elapsed > feedDetailRecoveryBudget+time.Second {
 		t.Fatalf("exhaustion elapsed=%v, expected approximately %v", elapsed, feedDetailRecoveryBudget)
+	}
+}
+
+func TestFeedDetailRecoveryWaitCancellationRemainsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sleepStarted := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- waitFeedDetailVisibleWithMatcherPhase(
+			ctx, "feed-1", func() error { return nil },
+			func(context.Context) (currentFeedDetailProbe, error) { return currentFeedDetailProbe{}, nil },
+			func(sleepCtx context.Context, _, _ time.Duration) error {
+				close(sleepStarted)
+				<-sleepCtx.Done()
+				return sleepCtx.Err()
+			},
+			recoveredFeedDetailMatched,
+			"recovery",
+		)
+	}()
+	select {
+	case <-sleepStarted:
+	case <-time.After(time.Second):
+		t.Fatal("recovery wait did not reach sleep")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("recovery cancellation should remain Canceled: %v", err)
+		}
+		var visibilityErr *DetailVisibilityError
+		if errors.As(err, &visibilityErr) {
+			t.Fatalf("cancellation should not be converted to deadline summary: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("recovery wait did not stop after cancellation")
 	}
 }
 

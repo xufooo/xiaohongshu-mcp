@@ -216,6 +216,18 @@ func waitFeedDetailVisibleWithMatcher(
 	sleep func(context.Context, time.Duration, time.Duration) error,
 	matched func(currentFeedDetailProbe, string) bool,
 ) error {
+	return waitFeedDetailVisibleWithMatcherPhase(ctx, feedID, pageErr, probe, sleep, matched, "primary")
+}
+
+func waitFeedDetailVisibleWithMatcherPhase(
+	ctx context.Context,
+	feedID string,
+	pageErr func() error,
+	probe func(context.Context) (currentFeedDetailProbe, error),
+	sleep func(context.Context, time.Duration, time.Duration) error,
+	matched func(currentFeedDetailProbe, string) bool,
+	phase string,
+) error {
 	started := time.Now()
 	probes := 0
 	defer func() { observeWaitWithProbes("feed_detail_visible", time.Since(started), probes) }()
@@ -223,13 +235,30 @@ func waitFeedDetailVisibleWithMatcher(
 	deadline := time.Now().Add(feedDetailVisibleWaitBudget)
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	var last currentFeedDetailProbe
+	var last *currentFeedDetailProbe
+	validSamples := 0
 	var lastErr error
 	matchedSamples := 0
+	waitContextError := func(ctxErr, probeErr error) error {
+		if probeErr != nil && IsFatalRendererError(probeErr) {
+			return errors.Join(ctxErr, probeErr)
+		}
+		if phase != "recovery" || !errors.Is(ctxErr, context.DeadlineExceeded) {
+			return ctxErr
+		}
+		cause := ctxErr
+		if probeErr != nil && !errors.Is(cause, probeErr) {
+			cause = errors.Join(cause, probeErr)
+		}
+		if lastErr != nil && !errors.Is(cause, lastErr) {
+			cause = errors.Join(cause, lastErr)
+		}
+		return newDetailVisibilityWaitError(phase, "transient_error", cause, probes, validSamples, last)
+	}
 
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return waitContextError(err, nil)
 		}
 		if err := pageErr(); err != nil {
 			return err
@@ -237,10 +266,7 @@ func waitFeedDetailVisibleWithMatcher(
 		probes++
 		probeResult, err := probe(waitCtx)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			if err != nil && IsFatalRendererError(err) {
-				return errors.Join(ctxErr, err)
-			}
-			return ctxErr
+			return waitContextError(ctxErr, err)
 		}
 		if err != nil {
 			matchedSamples = 0
@@ -248,11 +274,12 @@ func waitFeedDetailVisibleWithMatcher(
 				return err
 			}
 			if !isTransientCurrentDetailProbeError(err) {
-				return newDetailVisibilityError("permanent_error", err)
+				return newDetailVisibilityWaitError(phase, "permanent_error", err, probes, validSamples, last)
 			}
 			lastErr = err
 		} else {
-			last = probeResult
+			last = &probeResult
+			validSamples++
 			lastErr = nil
 			if matched(probeResult, feedID) {
 				matchedSamples++
@@ -267,6 +294,9 @@ func waitFeedDetailVisibleWithMatcher(
 			break
 		}
 		if err := sleep(waitCtx, 300*time.Millisecond, 500*time.Millisecond); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return waitContextError(ctxErr, err)
+			}
 			if errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(deadline) {
 				break
 			}
@@ -274,9 +304,9 @@ func waitFeedDetailVisibleWithMatcher(
 		}
 	}
 	if lastErr != nil {
-		return newDetailVisibilityError("transient_error", lastErr)
+		return newDetailVisibilityWaitError(phase, "transient_error", lastErr, probes, validSamples, last)
 	}
-	return newDetailVisibilityError("unmatched", nil, last)
+	return newDetailVisibilityWaitError(phase, "unmatched", nil, probes, validSamples, last)
 }
 
 func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string, cause error) bool {
@@ -303,7 +333,7 @@ func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page
 	}
 	recoveryCtx, cancel := context.WithTimeout(ctx, feedDetailRecoveryBudget)
 	defer cancel()
-	err := waitFeedDetailVisibleWithMatcher(
+	err := waitFeedDetailVisibleWithMatcherPhase(
 		recoveryCtx,
 		feedID,
 		page.Err,
@@ -314,6 +344,7 @@ func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page
 			return page.Context(sleepCtx).SleepRandom(min, max)
 		},
 		recoveredFeedDetailMatched,
+		"recovery",
 	)
 	if err != nil {
 		if a != nil {
@@ -443,7 +474,11 @@ func (a *NoteOpenAction) verifyRecoveredTarget(ctx context.Context, counter *eva
 }
 
 type DetailVisibilityError struct {
+	phase                     string
 	probeTerminal             string
+	probes                    int
+	validSamples              int
+	lastValid                 *currentFeedDetailProbe
 	urlMatched                string
 	visibleDetailCount        string
 	visibleMatchedDetailCount string
@@ -467,8 +502,18 @@ func (e *DetailVisibilityError) Diagnostic() string {
 	if e == nil || e.probeTerminal == "" || e.urlMatched == "" || e.visibleDetailCount == "" || e.visibleMatchedDetailCount == "" || e.stateMatched == "" || e.probeError == "" {
 		return ""
 	}
-	return fmt.Sprintf("probe_terminal=%s probe_error=%s url_matched=%s visible_detail_count=%s visible_matched_detail_count=%s state_matched=%s",
-		e.probeTerminal, e.probeError, e.urlMatched, e.visibleDetailCount, e.visibleMatchedDetailCount, e.stateMatched)
+	phase := ""
+	if e.phase != "" {
+		phase = "phase=" + e.phase + " "
+	}
+	lastSample := "last_valid_sample=none"
+	if e.lastValid != nil {
+		last := e.lastValid
+		lastSample = fmt.Sprintf("last_valid_sample=present last_valid_url_matched=%s last_valid_visible_count=%s last_valid_root_matched=%s last_valid_state_matched=%s last_reject=%s media_mismatch=%s",
+			boolCategory(last.URLMatched), countCategory(last.VisibleDetailCount), boolCategory(last.VisibleMatchedDetailCount == 1), boolCategory(last.StateMatched), detailRejectCategory(last.Reject), detailMediaMismatchCategory(last.MediaMismatch))
+	}
+	return fmt.Sprintf("%sprobe_terminal=%s probe_error=%s probes=%d valid_samples=%d url_matched=%s visible_detail_count=%s visible_matched_detail_count=%s state_matched=%s %s",
+		phase, e.probeTerminal, e.probeError, e.probes, e.validSamples, e.urlMatched, e.visibleDetailCount, e.visibleMatchedDetailCount, e.stateMatched, lastSample)
 }
 
 func newDetailVisibilityError(terminal string, cause error, probes ...currentFeedDetailProbe) error {
@@ -483,12 +528,45 @@ func newDetailVisibilityError(terminal string, cause error, probes ...currentFee
 	}
 	if len(probes) == 1 {
 		probe := probes[0]
-		visibility.urlMatched = boolCategory(probe.URLMatched)
-		visibility.visibleDetailCount = countCategory(probe.VisibleDetailCount)
-		visibility.visibleMatchedDetailCount = countCategory(probe.VisibleMatchedDetailCount)
-		visibility.stateMatched = boolCategory(probe.StateMatched)
+		visibility.lastValid = &probe
+		if terminal == "unmatched" {
+			visibility.urlMatched = boolCategory(probe.URLMatched)
+			visibility.visibleDetailCount = countCategory(probe.VisibleDetailCount)
+			visibility.visibleMatchedDetailCount = countCategory(probe.VisibleMatchedDetailCount)
+			visibility.stateMatched = boolCategory(probe.StateMatched)
+		}
 	}
 	return visibility
+}
+
+func newDetailVisibilityWaitError(phase, terminal string, cause error, probes, validSamples int, last *currentFeedDetailProbe) error {
+	var samples []currentFeedDetailProbe
+	if last != nil {
+		samples = []currentFeedDetailProbe{*last}
+	}
+	result := newDetailVisibilityError(terminal, cause, samples...).(*DetailVisibilityError)
+	result.phase = phase
+	result.probes = probes
+	result.validSamples = validSamples
+	return result
+}
+
+func detailRejectCategory(value string) string {
+	switch value {
+	case "root", "url", "active_id", "state_id", "title", "author", "desc", "media", "exception", "none":
+		return value
+	default:
+		return "unknown"
+	}
+}
+
+func detailMediaMismatchCategory(value string) string {
+	switch value {
+	case "scheme_only", "other":
+		return value
+	default:
+		return "unknown"
+	}
 }
 
 func detailProbeErrorCategory(terminal string, err error) string {

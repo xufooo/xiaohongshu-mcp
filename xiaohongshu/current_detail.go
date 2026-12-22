@@ -14,6 +14,13 @@ import (
 )
 
 const xhsProbeFeedMatchJS = `
+			let detailRejectReason = "none";
+			let detailMediaMismatch = "unknown";
+			const rejectDetail = (reason) => {
+				if (detailRejectReason === "none") detailRejectReason = reason;
+				return false;
+			};
+			const detailMediaURLWithoutScheme = (value) => String(value).replace(/^https?:\/\//, "").split("?")[0].split("#")[0];
 			const detailURLMatchesFeedID = (rawURL) => {
 				if (!feedID) return false;
 				try {
@@ -171,21 +178,21 @@ const xhsProbeFeedMatchJS = `
 					tags.map((tag) => tag + "[话题]#").join(" ") === stateDesc;
 			};
 			const detailRootContentMatched = (fid) => {
-				if (!fid) return false;
+				if (!fid) return rejectDetail("active_id");
 				try {
 					const root = uniqueDetailRoot();
-					if (!root) return false;
+					if (!root) return rejectDetail("root");
 					const map = stateNoteDetailMap();
 					const note = stateNoteOf(map, fid);
-					if (!note) return false;
+					if (!note) return rejectDetail("state_id");
 					const stateTitle = cleanText(unwrapActiveValue(note.title ?? note.displayTitle ?? ""));
 					const rootTitle = rootTextBySelectors(root, ["#detail-title", ".note-content .title"]);
 					if (stateTitle || rootTitle) {
-						if (!stateTitle || !rootTitle || rootTitle !== stateTitle) return false;
+						if (!stateTitle || !rootTitle || rootTitle !== stateTitle) return rejectDetail("title");
 					}
 					const stateUser = unwrapActiveValue(note.user);
 					const stateUserId = String(unwrapActiveValue(stateUser?.userId ?? stateUser?.user_id ?? stateUser?.id) ?? "");
-					if (!stateUserId) return false;
+					if (!stateUserId) return rejectDetail("author");
 					let authorOk = false;
 					try {
 						const zone = root;
@@ -194,12 +201,12 @@ const xhsProbeFeedMatchJS = `
 							if (userIdFromProfileHref(a.href) === stateUserId) { authorOk = true; break; }
 						}
 					} catch (_) { authorOk = false; }
-					if (!authorOk) return false;
+					if (!authorOk) return rejectDetail("author");
 					const stateDesc = cleanText(unwrapActiveValue(note.desc ?? note.description ?? note.content ?? ""));
 					if (stateDesc) {
 						const rootDesc = rootTextBySelectors(root, ["#detail-desc", ".note-content .desc", ".note-text"]);
-						if (!rootDesc) return false;
-						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return false;
+						if (!rootDesc) return rejectDetail("desc");
+						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return rejectDetail("desc");
 					}
 					const stateImages = stateImageUrlsOf(note);
 					if (stateImages.length > 0) {
@@ -215,30 +222,40 @@ const xhsProbeFeedMatchJS = `
 						let allMatch = true;
 						for (const src of rootImages) {
 							let one = false;
+							let schemeOnly = false;
 							for (const su of stateImages) {
 								if (!su) continue;
 								if (src === su || String(su).split("?")[0].split("#")[0] === src.split("?")[0].split("#")[0]) { one = true; break; }
+								const srcText = String(src);
+								const stateText = String(su);
+								const srcScheme = srcText.match(/^https?:\/\//)?.[0] || "";
+								const stateScheme = stateText.match(/^https?:\/\//)?.[0] || "";
+								if (srcScheme && stateScheme && srcScheme !== stateScheme && detailMediaURLWithoutScheme(srcText) === detailMediaURLWithoutScheme(stateText)) schemeOnly = true;
 							}
-							if (!one) { allMatch = false; break; }
+							if (!one) {
+								detailMediaMismatch = schemeOnly ? "scheme_only" : "other";
+								allMatch = false;
+								break;
+							}
 						}
-						if (!allMatch) return false;
+						if (!allMatch) return rejectDetail("media");
 					}
 					return true;
-				} catch (_) { return false; }
+				} catch (_) { return rejectDetail("exception"); }
 			};
 			const detailRootMatched = (fid) => {
-				if (!fid) return false;
+				if (!fid) return rejectDetail("active_id");
 				try {
-					if (uniqueDetailRootCount() !== 1) return false;
-					if (!uniqueDetailRoot()) return false;
-					if (!detailURLMatchesFeedID(location.href)) return false;
-					if (activeNoteId() !== fid) return false;
+					if (uniqueDetailRootCount() !== 1) return rejectDetail("root");
+					if (!uniqueDetailRoot()) return rejectDetail("root");
+					if (!detailURLMatchesFeedID(location.href)) return rejectDetail("url");
+					if (activeNoteId() !== fid) return rejectDetail("active_id");
 					const map = stateNoteDetailMap();
-					if (targetStateNoteId(map, fid) !== fid) return false;
-					if (!map || !Object.prototype.hasOwnProperty.call(map, fid)) return false;
+					if (targetStateNoteId(map, fid) !== fid) return rejectDetail("state_id");
+					if (!map || !Object.prototype.hasOwnProperty.call(map, fid)) return rejectDetail("state_id");
 					if (!detailRootContentMatched(fid)) return false;
 					return true;
-				} catch (_) { return false; }
+				} catch (_) { return rejectDetail("exception"); }
 			};
 			const elementMatchesFeedID = (el) => {
 				if (!feedID || !el) return false;
@@ -316,11 +333,12 @@ const (
 )
 
 type currentFeedDetailProbe struct {
-	URL                       string `json:"url"`
 	URLMatched                bool   `json:"url_matched"`
 	VisibleDetailCount        int    `json:"visible_detail_count"`
 	VisibleMatchedDetailCount int    `json:"visible_matched_detail_count"`
 	StateMatched              bool   `json:"state_matched"`
+	Reject                    string `json:"reject"`
+	MediaMismatch             string `json:"media_mismatch"`
 }
 
 func currentDetailProbeExpression(probeJS, feedID, detailSelector string) (string, error) {
@@ -342,11 +360,12 @@ func probeCurrentFeedDetail(ctx context.Context, page *hrod.Page, feedID string)
 			const matched = detailRootMatched(feedID);
 			const hasState = Boolean(feedID && stateMap && Object.prototype.hasOwnProperty.call(stateMap, feedID) && activeNoteId() === feedID && targetStateNoteId(stateMap, feedID) === feedID);
 			return JSON.stringify({
-				url: location.href.slice(0, 300),
 				url_matched: detailURLMatchesFeedID(location.href),
 				visible_detail_count: rootCount,
 				visible_matched_detail_count: matched ? 1 : 0,
 				state_matched: hasState,
+				reject: detailRejectReason,
+				media_mismatch: detailMediaMismatch,
 		});
 	}`
 	expression, err := currentDetailProbeExpression(probeJS, feedID, SelectorFeedDetailReady)
