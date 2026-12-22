@@ -955,18 +955,25 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		return strings.Join(parts, " ")
 	}
 	tenTopics := []string{"#话题一", "#话题二", "#话题三", "#话题四", "#话题五", "#话题六", "#话题七", "#话题八", "#话题九", "#话题十"}
+	nineTopics := tenTopics[:9]
 	tests := []struct {
 		name         string
 		stateDesc    string
 		tags         []string
+		prefixText   string
 		extraText    string
 		hiddenIndex  int
 		commentIndex int
 		want         bool
 	}{
 		{name: "十个话题及多种空白", stateDesc: strings.Join([]string{"#话题一[话题]#", "#话题二[话题]#", "#话题三[话题]#", "#话题四[话题]#", "#话题五[话题]#", "#话题六[话题]#", "#话题七[话题]#", "#话题八[话题]#", "#话题九[话题]#", "#话题十[话题]#"}, "\n	  "), tags: tenTopics, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "混合正文末尾话题", stateDesc: "正文 #甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "三段正文和九个话题", stateDesc: "第一段正文\n第二段正文\n第三段正文 " + topicDescription(nineTopics), tags: nineTopics, prefixText: "第一段正文\n第二段正文\n第三段正文 ", hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "单话题", stateDesc: topicDescription([]string{"#单个"}), tags: []string{"#单个"}, hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "重复话题", stateDesc: topicDescription([]string{"#重复", "#重复"}), tags: []string{"#重复", "#重复"}, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "混合正文内容不一致", stateDesc: "另一段正文 #话题[话题]#", tags: []string{"#话题"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "正文和话题缺少边界", stateDesc: "正文#话题[话题]#", tags: []string{"#话题"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "正文纯文本冒充末尾话题", stateDesc: "正文 #话题 #话题[话题]#", tags: []string{"#话题"}, prefixText: "正文 ", extraText: " #话题", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "state话题缺项", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#一个"}, hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "DOM话题多项", stateDesc: topicDescription([]string{"#一个"}), tags: []string{"#一个", "#两个"}, hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "话题换序", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#两个", "#一个"}, hiddenIndex: -1, commentIndex: -1, want: false},
@@ -993,6 +1000,10 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("编码 DOM 正文: %v", err)
 			}
+			prefixJSON, err := json.Marshal(tt.prefixText)
+			if err != nil {
+				t.Fatalf("编码话题前正文: %v", err)
+			}
 			mutation := `() => {
 				const root = Array.from(document.querySelectorAll(".note-detail-mask")).find((el) => {
 					const rect = el.getBoundingClientRect();
@@ -1000,7 +1011,9 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 				});
 				const desc = root.querySelector("#detail-desc");
 				const tags = ` + string(tagsJSON) + `;
+				const prefix = ` + string(prefixJSON) + `;
 				desc.replaceChildren();
+				if (prefix) desc.appendChild(document.createTextNode(prefix));
 				for (let i = 0; i < tags.length; i++) {
 					const link = document.createElement("a");
 					link.className = "tag";

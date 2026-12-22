@@ -164,7 +164,7 @@ const xhsProbeFeedMatchJS = `
 				return out;
 			};
 			const topicDescMatches = (root, stateDesc, rootDesc) => {
-				if (!stateDesc.startsWith("#") || !stateDesc.endsWith("[话题]#")) return false;
+				if (!stateDesc.endsWith("[话题]#")) return false;
 				const desc = root.querySelector("#detail-desc");
 				if (!desc || cleanText(desc.innerText) !== rootDesc) return false;
 				const links = Array.from(desc.querySelectorAll("a.tag"));
@@ -173,9 +173,17 @@ const xhsProbeFeedMatchJS = `
 					a.closest(".comments-container, .comments-el, .parent-comment, .comment-item")
 				)) return false;
 				const tags = links.map((a) => cleanText(a.innerText));
-				return tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag)) &&
-					tags.join(" ") === rootDesc &&
-					tags.map((tag) => tag + "[话题]#").join(" ") === stateDesc;
+				if (!tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag))) return false;
+				const topicText = tags.join(" ");
+				const range = desc.ownerDocument.createRange();
+				range.setStart(links[0], 0);
+				range.setEnd(desc, desc.childNodes.length);
+				if (cleanText(range.toString()) !== topicText) return false;
+				const markedTopics = tags.map((tag) => tag + "[话题]#").join(" ");
+				if (rootDesc === topicText) return markedTopics === stateDesc;
+				if (!rootDesc.endsWith(" " + topicText)) return false;
+				const prefix = rootDesc.slice(0, -topicText.length);
+				return prefix + markedTopics === stateDesc;
 			};
 			const detailRootContentMatched = (fid) => {
 				if (!fid) return rejectDetail("active_id");
