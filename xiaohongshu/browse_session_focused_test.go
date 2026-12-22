@@ -3,6 +3,7 @@ package xiaohongshu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -350,6 +351,224 @@ func TestFeedCursorFinalRefreshErrorDoesNotConsumePosition(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func newFocusedSearchBatchSession(t *testing.T, client *searchP0CDPClient) *BrowseSession {
+	t.Helper()
+	rawPage, _ := newSearchP0Element(t, client)
+	manager := NewBrowseSessionManager(time.Minute)
+	t.Cleanup(manager.CloseAll)
+	session := manager.Create(nil, nil, nil)
+	session.mu.Lock()
+	session.page = (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	session.searchKeyword = "old"
+	feeds := make([]Feed, 10)
+	for i := range feeds {
+		feeds[i].ID = fmt.Sprintf("old-%d", i)
+	}
+	session.results, session.nextResultIndex = replaceSessionResults(feeds)
+	session.mu.Unlock()
+	return session
+}
+
+func assertFocusedSearchResults(t *testing.T, session *BrowseSession, wantOld bool) {
+	t.Helper()
+	session.mu.Lock()
+	count := len(session.semanticResultsLocked())
+	index := session.nextResultIndex
+	keyword := session.searchKeyword
+	resultCount := len(session.results)
+	session.mu.Unlock()
+	if wantOld {
+		if count != 10 || index != 10 || resultCount != 20 || keyword != "old" {
+			t.Fatalf("previous search changed: count=%d index=%d refs=%d keyword=%q", count, index, resultCount, keyword)
+		}
+	} else if count != 0 || index != 0 || resultCount != 0 || keyword != "" {
+		t.Fatalf("stale search results remain: count=%d index=%d refs=%d keyword=%q", count, index, resultCount, keyword)
+	}
+	for _, ref := range []string{"0", "9", "old-0", "old-9"} {
+		_, err := session.resolveResult(ref)
+		if wantOld && err != nil {
+			t.Errorf("old result %q stopped resolving: %v", ref, err)
+		}
+		if !wantOld && err == nil {
+			t.Errorf("stale result %q still resolves", ref)
+		}
+	}
+	if !wantOld {
+		guidance := session.Guidance("", nil)
+		if guidance.NextStep != nil && guidance.NextStep.Tool == "open_note" {
+			t.Fatal("empty results still recommend open_note")
+		}
+		for _, ref := range []string{"0", "9", "old-0"} {
+			if _, err := session.OpenNote(context.Background(), ref, "", ""); err == nil {
+				t.Errorf("OpenNote accepted stale result %q", ref)
+			}
+		}
+	}
+}
+
+func TestSearchBatchFailedKeywordReplacementInvalidatesPreviousResults(t *testing.T) {
+	cases := []struct {
+		name        string
+		pageKeyword string
+		includeAI   bool
+		failure     error
+	}{
+		{name: "collection deadline", pageKeyword: "new", failure: context.DeadlineExceeded},
+		{name: "collection error", pageKeyword: "new", failure: errors.New("collection failed")},
+		{name: "AI preflight deadline", pageKeyword: "old", includeAI: true, failure: context.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: tc.pageKeyword}
+			if tc.includeAI {
+				client.aiProbeErr = tc.failure
+			} else {
+				client.collectionErr = tc.failure
+			}
+			session := newFocusedSearchBatchSession(t, client)
+			var err error
+			if tc.includeAI {
+				result, next, more, searchErr := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+				err = searchErr
+				if result.Feeds != nil || result.AIChat != nil || next != nil || more {
+					t.Fatalf("failed AI search returned a batch: result=%+v next=%v more=%t", result, next, more)
+				}
+			} else {
+				feeds, next, more, searchErr := session.SearchBatch(context.Background(), "new", nil, nil, 1)
+				err = searchErr
+				if feeds != nil || next != nil || more {
+					t.Fatalf("failed search returned a batch: feeds=%v next=%v more=%t", feeds, next, more)
+				}
+			}
+			if !errors.Is(err, tc.failure) {
+				t.Fatalf("search error was not preserved: got=%v want=%v", err, tc.failure)
+			}
+			assertFocusedSearchResults(t, session, false)
+			if len(session.opToken) != 1 {
+				t.Fatal("failed search did not release the operation token")
+			}
+		})
+	}
+}
+
+func TestSearchBatchFailurePreservesResultsOutsideKeywordReplacement(t *testing.T) {
+	t.Run("same keyword", func(t *testing.T) {
+		failure := errors.New("same-keyword refresh failed")
+		client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old", collectionErr: failure}
+		session := newFocusedSearchBatchSession(t, client)
+		_, _, _, err := session.SearchBatch(context.Background(), "old", nil, nil, 1)
+		if !errors.Is(err, failure) {
+			t.Fatalf("same-keyword error was not preserved: %v", err)
+		}
+		assertFocusedSearchResults(t, session, true)
+	})
+
+	t.Run("invalid filters", func(t *testing.T) {
+		client := &searchP0CDPClient{searchRoute: true, searchKeyword: "new"}
+		session := newFocusedSearchBatchSession(t, client)
+		targetCalls := client.targetCalls
+		_, _, _, err := session.SearchBatch(context.Background(), "new", []FilterOption{{SortBy: "invalid-sort"}}, nil, 1)
+		if err == nil {
+			t.Fatal("invalid filter was accepted")
+		}
+		if client.targetCalls != targetCalls {
+			t.Fatalf("invalid filters triggered Target query: before=%d after=%d", targetCalls, client.targetCalls)
+		}
+		assertFocusedSearchResults(t, session, true)
+		if len(session.opToken) != 1 {
+			t.Fatal("invalid filters did not release the operation token")
+		}
+	})
+
+	t.Run("canceled before operation", func(t *testing.T) {
+		client := &searchP0CDPClient{searchRoute: true, searchKeyword: "new"}
+		session := newFocusedSearchBatchSession(t, client)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, _, err := session.SearchBatch(ctx, "new", nil, nil, 1)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-operation cancellation was not preserved: %v", err)
+		}
+		assertFocusedSearchResults(t, session, true)
+	})
+}
+
+func TestSearchBatchFailedFinalRefreshInvalidatesPreviousResults(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "new"}
+	session := newFocusedSearchBatchSession(t, client)
+	failure := errors.New("final refresh failed")
+	session.evalJS = func(context.Context, *hrod.Page, string) (*proto.RuntimeRemoteObject, error) {
+		return nil, failure
+	}
+	feeds, next, more, err := session.SearchBatch(context.Background(), "new", nil, nil, 1)
+	if !errors.Is(err, failure) || feeds != nil || next != nil || more {
+		t.Fatalf("final refresh failure changed its return: feeds=%v next=%v more=%t err=%v", feeds, next, more, err)
+	}
+	assertFocusedSearchResults(t, session, false)
+	if len(session.opToken) != 1 {
+		t.Fatal("final refresh failure did not release the operation token")
+	}
+}
+
+func TestSearchBatchSuccessfulKeywordReplacementCommitsNewResults(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "new"}
+	session := newFocusedSearchBatchSession(t, client)
+	feeds, next, more, err := session.SearchBatch(context.Background(), "new", nil, nil, 1)
+	if err != nil || len(feeds) != 1 || feeds[0].ID != "a" || next == nil || !more {
+		t.Fatalf("successful replacement returned an unexpected batch: feeds=%v next=%v more=%t err=%v", feeds, next, more, err)
+	}
+	session.mu.Lock()
+	keyword := session.searchKeyword
+	results := len(session.semanticResultsLocked())
+	session.mu.Unlock()
+	if keyword != "new" || results != 1 {
+		t.Fatalf("new search was not committed: keyword=%q results=%d", keyword, results)
+	}
+	if got, err := session.resolveResult("0"); err != nil || got.ID != "a" {
+		t.Fatalf("new result index was not committed: feed=%+v err=%v", got, err)
+	}
+	if _, err := session.resolveResult("old-0"); err == nil {
+		t.Fatal("successful replacement retained an old note ID reference")
+	}
+}
+
+func TestSearchBatchFailedPreflightAfterHomePreservesHomeResults(t *testing.T) {
+	client := &searchP0CDPClient{
+		feedBatch:            true,
+		searchRoute:          true,
+		searchKeyword:        "A",
+		homeCollectionResult: `{"dom":[{"id":"home-a","modelType":"note"},{"id":"home-b","modelType":"note"}],"state":[]}`,
+	}
+	session := newFocusedSearchBatchSession(t, client)
+	if feeds, _, _, err := session.SearchBatch(context.Background(), "A", nil, nil, 1); err != nil || len(feeds) != 1 || feeds[0].ID != "a" {
+		t.Fatalf("search A failed: feeds=%v err=%v", feeds, err)
+	}
+	client.searchRoute = false
+	if feeds, _, _, err := session.ListFeedsBatch(context.Background(), nil, 1); err != nil || len(feeds) != 1 || feeds[0].ID != "home-a" {
+		t.Fatalf("home list failed: feeds=%v err=%v", feeds, err)
+	}
+	client.aiProbeErr = context.DeadlineExceeded
+	result, next, more, err := session.SearchBatchWithAI(context.Background(), "B", nil, nil, 1)
+	if !errors.Is(err, context.DeadlineExceeded) || result.Feeds != nil || result.AIChat != nil || next != nil || more || client.aiProbes != 1 || client.collections != 2 {
+		t.Fatalf("search B preflight did not fail as expected: result=%+v next=%v more=%t probes=%d collections=%d err=%v", result, next, more, client.aiProbes, client.collections, err)
+	}
+	session.mu.Lock()
+	keyword, count, refs := session.searchKeyword, session.nextResultIndex, len(session.results)
+	session.mu.Unlock()
+	if keyword != "" || count != 1 || refs != 2 {
+		t.Fatalf("failed search changed home results: keyword=%q count=%d refs=%d", keyword, count, refs)
+	}
+	for _, tc := range []struct{ ref, id string }{{"0", "home-a"}, {"home-a", "home-a"}} {
+		feed, err := session.resolveResult(tc.ref)
+		if err != nil || feed.ID != tc.id {
+			t.Errorf("home result %q: feed=%+v err=%v", tc.ref, feed, err)
+		}
+	}
+	if _, err := session.resolveResult("a"); err == nil {
+		t.Fatal("home results retained the previous search ID")
 	}
 }
 

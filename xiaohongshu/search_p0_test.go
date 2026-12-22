@@ -18,22 +18,25 @@ import (
 )
 
 type searchP0CDPClient struct {
-	eventCh      chan *cdp.Event
-	eventOnce    sync.Once
-	closeOnce    sync.Once
-	panelOpen    bool
-	panelProbes  int
-	buttonClicks int
-	hit          bool
-	mouseEvents  []proto.InputDispatchMouseEventType
-	feedBatch    bool
-	searchRoute  bool
-	collections  int
-	homeReadErr  error
-	aiProbeErr   error
-	aiProbes     int
-	targetCalls  int
-	navigateErr  error
+	eventCh              chan *cdp.Event
+	eventOnce            sync.Once
+	closeOnce            sync.Once
+	panelOpen            bool
+	panelProbes          int
+	buttonClicks         int
+	hit                  bool
+	mouseEvents          []proto.InputDispatchMouseEventType
+	feedBatch            bool
+	searchRoute          bool
+	searchKeyword        string
+	collections          int
+	homeCollectionResult string
+	collectionErr        error
+	homeReadErr          error
+	aiProbeErr           error
+	aiProbes             int
+	targetCalls          int
+	navigateErr          error
 }
 
 func (c *searchP0CDPClient) Event() <-chan *cdp.Event {
@@ -68,7 +71,11 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			return []byte(`{"targetInfo":{"targetId":"target-1","url":"about:blank"}}`), nil
 		}
 		if c.searchRoute {
-			return []byte(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/search_result?keyword=same"}}`), nil
+			keyword := c.searchKeyword
+			if keyword == "" {
+				keyword = "same"
+			}
+			return []byte(fmt.Sprintf(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/search_result?keyword=%s"}}`, keyword)), nil
 		}
 		if c.feedBatch {
 			return []byte(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/explore"}}`), nil
@@ -87,9 +94,21 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 				return nil, c.aiProbeErr
 			}
 			return []byte(`{"result":{"type":"string","value":"{}"}}`), nil
+		case c.feedBatch && !c.searchRoute && strings.Contains(request.Expression, "out.home_feed_count = sizeOf(unwrap(state.feed?.feeds))"):
+			return []byte(`{"result":{"type":"string","value":"{\"home_feed_count\":1}"}}`), nil
+		case c.feedBatch && strings.Contains(request.Expression, "Array.isArray(feeds?.value)"):
+			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
 		case c.feedBatch && strings.Contains(request.Expression, "includeState"):
 			c.collections++
-			return []byte(`{"result":{"type":"string","value":"{\"dom\":[{\"id\":\"a\",\"modelType\":\"note\"},{\"id\":\"b\",\"modelType\":\"note\"}],\"state\":[]}"}}`), nil
+			if c.collectionErr != nil {
+				return nil, c.collectionErr
+			}
+			collectionResult := `{"dom":[{"id":"a","modelType":"note"},{"id":"b","modelType":"note"}],"state":[]}`
+			if !c.searchRoute && c.homeCollectionResult != "" {
+				collectionResult = c.homeCollectionResult
+			}
+			encoded, _ := json.Marshal(collectionResult)
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%s}}`, encoded)), nil
 		case strings.Contains(request.Expression, ".filter-panel"):
 			c.panelProbes++
 			if c.panelOpen {
@@ -113,6 +132,8 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 				return nil, c.homeReadErr
 			}
 			return []byte(`{"result":{"type":"string","value":"[]"}}`), nil
+		case c.feedBatch && strings.Contains(request.FunctionDeclaration, "Array.isArray(feeds?.value)"):
+			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
 		case strings.TrimSpace(request.FunctionDeclaration) == "() => window":
 			return []byte(`{"result":{"type":"object","objectId":"window"}}`), nil
 		case strings.Contains(request.FunctionDeclaration, "JSON.stringify([window.innerWidth, window.innerHeight])"):

@@ -986,6 +986,7 @@ func (s *BrowseSession) ListFeedsBatch(ctx context.Context, cursor *FeedCursor, 
 		s.commentsComplete = false
 		s.initialCommentIDs = nil
 		s.results, s.nextResultIndex = replaceSessionResults(feeds)
+		s.searchKeyword = ""
 		s.resetNotificationSurfaceLocked()
 	} else {
 		originalCount := len(feeds)
@@ -1061,6 +1062,18 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		if err := validateSearchFilterRequest(filters); err != nil {
 			return SearchPageResult{}, nil, false, err
 		}
+		defer func() {
+			if err == nil {
+				return
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.searchKeyword != "" && s.searchKeyword != keyword {
+				s.results = nil
+				s.nextResultIndex = 0
+				s.searchKeyword = ""
+			}
+		}()
 		s.invalidateFeedCursor()
 		action := NewSearchAction(page.Context(opCtx))
 		var allFeeds []Feed
@@ -3020,8 +3033,9 @@ func (s *BrowseSession) reconcileAfterFailedSearch(ctx context.Context, operatio
 	s.mu.Lock()
 	page := s.page
 	closed := s.closed
+	hasDetail := s.opened && s.currentFeedID != ""
 	s.mu.Unlock()
-	if closed || page == nil {
+	if closed || page == nil || !hasDetail {
 		return
 	}
 	info, err := pageTargetInfo(ctx, page)
