@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -13,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,9 +68,14 @@ func TestLoadNoteMediaSecondImageSuccess(t *testing.T) {
 		runtimeEvaluateStringResponse(t, imageB),
 	}}
 	session := newReadyMediaSession(t, client, feedID)
+	webp := noteImageWebPFixture(t)
+	webpConfig, _, err := image.DecodeConfig(bytes.NewReader(webp))
+	if err != nil {
+		t.Fatal(err)
+	}
 	inputs := map[string][]byte{
 		imageA: noteImagePNG(t, 64, 64, color.RGBA{R: 230, A: 255}),
-		imageB: noteImagePNG(t, 1600, 100, color.RGBA{B: 230, A: 255}),
+		imageB: webp,
 	}
 	var requested []string
 	bodyClosed := make(chan struct{})
@@ -77,7 +85,10 @@ func TestLoadNoteMediaSecondImageSuccess(t *testing.T) {
 		if !ok {
 			return nil, errors.New("unexpected image URL")
 		}
-		return noteImageResponse(body, bodyClosed), nil
+		if req.Header.Get("Accept") != "image/jpeg, image/png, image/webp" {
+			return nil, errors.New("WebP is missing from the Accept header")
+		}
+		return noteImageResponseWithType(body, "image/webp", bodyClosed), nil
 	}
 	data, err := session.loadNoteMedia(context.Background(), feedID, 2, func(ctx context.Context, raw string) ([]byte, error) {
 		return downloadNoteImageWith(ctx, raw, roundTrip)
@@ -95,12 +106,11 @@ func TestLoadNoteMediaSecondImageSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第二图 JPEG 解码失败: %v", err)
 	}
-	if decoded.Bounds().Dx() != 1280 || decoded.Bounds().Dy() != 80 {
+	if decoded.Bounds().Dx() != webpConfig.Width || decoded.Bounds().Dy() != webpConfig.Height {
 		t.Fatalf("第二图 JPEG 尺寸错误: bounds=%v err=%v", decoded.Bounds(), err)
 	}
-	r, _, b, _ := decoded.At(640, 40).RGBA()
-	if b <= r || len(session.opToken) != 1 || !session.commentsComplete || len(session.initialCommentIDs) != 1 || session.initialCommentIDs[0] != "parent-old" {
-		t.Fatalf("第二图特征或会话评论状态错误: pixel=(%d,%d) tokens=%d comments=%v complete=%t", r, b, len(session.opToken), session.initialCommentIDs, session.commentsComplete)
+	if len(session.opToken) != 1 || !session.commentsComplete || len(session.initialCommentIDs) != 1 || session.initialCommentIDs[0] != "parent-old" {
+		t.Fatalf("第二图会话评论状态错误: tokens=%d comments=%v complete=%t", len(session.opToken), session.initialCommentIDs, session.commentsComplete)
 	}
 	select {
 	case <-bodyClosed:
@@ -338,6 +348,129 @@ func noteImagePNG(t *testing.T, width, height int, fill color.RGBA) []byte {
 	return append([]byte(nil), buf.Bytes()...)
 }
 
+func noteImageVP8Payload(t *testing.T) ([]byte, int, int) {
+	t.Helper()
+	encoded, err := os.ReadFile("testdata/note_image_vp8.base64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(encoded)), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 30 || string(data[:4]) != "RIFF" || string(data[8:16]) != "WEBPVP8 " || uint64(binary.LittleEndian.Uint32(data[4:8])) != uint64(len(data)-8) {
+		t.Fatal("invalid VP8 test fixture")
+	}
+	chunkSize := uint64(binary.LittleEndian.Uint32(data[16:20]))
+	if chunkSize < 10 || chunkSize+20+(chunkSize&1) != uint64(len(data)) {
+		t.Fatal("invalid VP8 test fixture length")
+	}
+	payload := append([]byte(nil), data[20:20+int(chunkSize)]...)
+	width := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff)
+	height := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff)
+	return payload, width, height
+}
+
+func noteImageWebPChunk(kind string, payload []byte) []byte {
+	chunk := append([]byte(kind), make([]byte, 4)...)
+	binary.LittleEndian.PutUint32(chunk[4:8], uint32(len(payload)))
+	chunk = append(chunk, payload...)
+	if len(payload)&1 != 0 {
+		chunk = append(chunk, 0)
+	}
+	return chunk
+}
+
+func noteImageWebPFile(chunks ...[]byte) []byte {
+	body := []byte("WEBP")
+	for _, chunk := range chunks {
+		body = append(body, chunk...)
+	}
+	data := append([]byte("RIFF"), make([]byte, 4)...)
+	binary.LittleEndian.PutUint32(data[4:8], uint32(len(body)))
+	return append(data, body...)
+}
+
+func noteImageWebPFixture(t *testing.T) []byte {
+	t.Helper()
+	payload, width, height := noteImageVP8Payload(t)
+	vp8x := make([]byte, 10)
+	vp8x[0] = 0x28
+	vp8x[4] = byte(width - 1)
+	vp8x[5] = byte((width - 1) >> 8)
+	vp8x[6] = byte((width - 1) >> 16)
+	vp8x[7] = byte(height - 1)
+	vp8x[8] = byte((height - 1) >> 8)
+	vp8x[9] = byte((height - 1) >> 16)
+	return noteImageWebPFile(
+		noteImageWebPChunk("VP8X", vp8x),
+		noteImageWebPChunk("ICCP", bytes.Repeat([]byte{1}, 456)),
+		noteImageWebPChunk("VP8 ", payload),
+		noteImageWebPChunk("EXIF", bytes.Repeat([]byte{1}, 68)),
+	)
+}
+
+func TestNoteImageWebP(t *testing.T) {
+	payload, width, height := noteImageVP8Payload(t)
+	static := noteImageWebPFile(noteImageWebPChunk("VP8 ", payload))
+	extended := noteImageWebPFixture(t)
+	for name, data := range map[string][]byte{"VP8": static, "VP8X with ICCP and EXIF": extended} {
+		t.Run(name, func(t *testing.T) {
+			jpegData, err := decodeNoteImage(context.Background(), bytes.NewReader(data), "image/webp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := jpeg.Decode(bytes.NewReader(jpegData))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if img.Bounds() != image.Rect(0, 0, width, height) {
+				t.Fatalf("invalid JPEG output: bounds=%v", img.Bounds())
+			}
+		})
+	}
+	if _, err := decodeNoteImage(context.Background(), bytes.NewReader(extended), "image/png"); err == nil {
+		t.Fatal("WebP MIME spoof accepted as PNG")
+	}
+	bad := map[string][]byte{}
+	bad["RIFF size mismatch"] = append([]byte(nil), extended...)
+	bad["RIFF size mismatch"][4]++
+	bad["truncated chunk"] = append([]byte(nil), extended[:len(extended)-1]...)
+	binary.LittleEndian.PutUint32(bad["truncated chunk"][4:8], uint32(len(bad["truncated chunk"])-8))
+	bad["oversized chunk length"] = append([]byte(nil), extended...)
+	for i := 16; i < 20; i++ {
+		bad["oversized chunk length"][i] = 0xff
+	}
+	bad["animation flag"] = append([]byte(nil), extended...)
+	bad["animation flag"][20] |= 0x02
+	bad["canvas mismatch"] = append([]byte(nil), extended...)
+	bad["canvas mismatch"][24]++
+	bad["oversized canvas"] = append([]byte(nil), extended...)
+	copy(bad["oversized canvas"][24:27], []byte{0xff, 0x1f, 0})
+	copy(bad["oversized canvas"][27:30], []byte{0xff, 0x1f, 0})
+	bad["unsupported VP8L"] = append([]byte(nil), extended...)
+	vp8Offset := bytes.Index(bad["unsupported VP8L"], []byte("VP8 "))
+	copy(bad["unsupported VP8L"][vp8Offset:vp8Offset+4], []byte("VP8L"))
+	bad["animation chunk"] = append([]byte(nil), extended...)
+	bad["animation chunk"] = append(bad["animation chunk"], noteImageWebPChunk("ANIM", make([]byte, 6))...)
+	binary.LittleEndian.PutUint32(bad["animation chunk"][4:8], uint32(len(bad["animation chunk"])-8))
+	bad["duplicate image chunk"] = append([]byte(nil), extended...)
+	bad["duplicate image chunk"] = append(bad["duplicate image chunk"], noteImageWebPChunk("VP8 ", payload)...)
+	binary.LittleEndian.PutUint32(bad["duplicate image chunk"][4:8], uint32(len(bad["duplicate image chunk"])-8))
+	bad["missing odd padding"] = append([]byte(nil), extended...)
+	bad["missing odd padding"][20] |= 0x04
+	bad["missing odd padding"] = append(bad["missing odd padding"], noteImageWebPChunk("XMP ", []byte{1})...)
+	bad["missing odd padding"] = bad["missing odd padding"][:len(bad["missing odd padding"])-1]
+	binary.LittleEndian.PutUint32(bad["missing odd padding"][4:8], uint32(len(bad["missing odd padding"])-8))
+	for name, data := range bad {
+		t.Run(name, func(t *testing.T) {
+			if _, _, ok := staticNoteWebPSize(data); ok {
+				t.Fatal("invalid WebP accepted")
+			}
+		})
+	}
+}
+
 type noteImageTestBody struct {
 	reader io.Reader
 	closed chan struct{}
@@ -352,9 +485,13 @@ func (b *noteImageTestBody) Close() error {
 }
 
 func noteImageResponse(data []byte, closed chan struct{}) *http.Response {
+	return noteImageResponseWithType(data, "image/png", closed)
+}
+
+func noteImageResponseWithType(data []byte, contentType string, closed chan struct{}) *http.Response {
 	return &http.Response{
 		StatusCode:    http.StatusOK,
-		Header:        http.Header{"Content-Type": []string{"image/png"}},
+		Header:        http.Header{"Content-Type": []string{contentType}},
 		Body:          &noteImageTestBody{reader: bytes.NewReader(data), closed: closed},
 		ContentLength: int64(len(data)),
 	}

@@ -3,6 +3,7 @@ package xiaohongshu
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
+	_ "golang.org/x/image/webp"
 )
 
 const noteImageHost = "sns-webpic-qc.xhscdn.com"
@@ -67,7 +69,7 @@ func downloadNoteImageWith(ctx context.Context, raw string, roundTrip func(*http
 	if err != nil {
 		return nil, errors.New("图片请求无效")
 	}
-	req.Header.Set("Accept", "image/jpeg, image/png")
+	req.Header.Set("Accept", "image/jpeg, image/png, image/webp")
 	resp, err := roundTrip(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -108,8 +110,8 @@ func readNoteImageResponse(ctx context.Context, resp *http.Response) ([]byte, er
 		return nil, errors.New("图片响应无效或超过 4 MiB")
 	}
 	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || (kind != "image/jpeg" && kind != "image/png") {
-		return nil, errors.New("仅支持 JPEG 或 PNG")
+	if err != nil || (kind != "image/jpeg" && kind != "image/png" && kind != "image/webp") {
+		return nil, errors.New("仅支持 JPEG、PNG 或静态 WebP")
 	}
 	return decodeNoteImage(ctx, resp.Body, kind)
 }
@@ -119,12 +121,22 @@ func decodeNoteImage(ctx context.Context, body io.Reader, kind string) ([]byte, 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil || len(data) > noteInputLimit || http.DetectContentType(data) != kind {
+	if err != nil || len(data) > noteInputLimit {
+		return nil, errors.New("图片内容无效或超过 4 MiB")
+	}
+	webpWidth, webpHeight := 0, 0
+	if kind == "image/webp" {
+		var ok bool
+		webpWidth, webpHeight, ok = staticNoteWebPSize(data)
+		if !ok {
+			return nil, errors.New("WebP 内容无效或不受支持")
+		}
+	} else if http.DetectContentType(data) != kind {
 		return nil, errors.New("图片内容无效或超过 4 MiB")
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	w, h := cfg.Width, cfg.Height
-	if err != nil || "image/"+format != kind || min(w, h) <= 48 || max(w, h) > 8192 || w*h > 6000000 {
+	if err != nil || "image/"+format != kind || !noteImageSizeAllowed(w, h) || (kind == "image/webp" && (w != webpWidth || h != webpHeight)) {
 		return nil, errors.New("图片格式或尺寸不受支持")
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
@@ -155,4 +167,111 @@ func decodeNoteImage(ctx context.Context, body io.Reader, kind string) ([]byte, 
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+func noteImageSizeAllowed(width, height int) bool {
+	if width < 49 || height < 49 || width > 8192 || height > 8192 {
+		return false
+	}
+	return uint64(width)*uint64(height) <= 6000000
+}
+
+func staticNoteWebPSize(data []byte) (int, int, bool) {
+	if len(data) < 20 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" || uint64(binary.LittleEndian.Uint32(data[4:8])) != uint64(len(data)-8) {
+		return 0, 0, false
+	}
+	position := 12
+	chunkCount := 0
+	seenVP8X, seenICCP, seenEXIF, seenXMP, seenImage := false, false, false, false, false
+	flags := byte(0)
+	canvasWidth, canvasHeight := 0, 0
+	imageWidth, imageHeight := 0, 0
+	for position < len(data) {
+		if len(data)-position < 8 {
+			return 0, 0, false
+		}
+		chunkType := string(data[position : position+4])
+		chunkSize := uint64(binary.LittleEndian.Uint32(data[position+4 : position+8]))
+		payloadStart := position + 8
+		payloadEnd := uint64(payloadStart) + chunkSize
+		if payloadEnd > uint64(len(data)) {
+			return 0, 0, false
+		}
+		next := payloadEnd
+		if chunkSize&1 != 0 {
+			if next >= uint64(len(data)) {
+				return 0, 0, false
+			}
+			next++
+		}
+		if next > uint64(len(data)) {
+			return 0, 0, false
+		}
+		payload := data[payloadStart:int(payloadEnd)]
+		if chunkCount == 0 && chunkType != "VP8X" && chunkType != "VP8 " {
+			return 0, 0, false
+		}
+		switch chunkType {
+		case "VP8X":
+			if chunkCount != 0 || seenVP8X || chunkSize != 10 {
+				return 0, 0, false
+			}
+			flags = payload[0]
+			if flags&0xc1 != 0 || flags&0x12 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
+				return 0, 0, false
+			}
+			canvasWidth = 1 + int(payload[4]) + (int(payload[5]) << 8) + (int(payload[6]) << 16)
+			canvasHeight = 1 + int(payload[7]) + (int(payload[8]) << 8) + (int(payload[9]) << 16)
+			if !noteImageSizeAllowed(canvasWidth, canvasHeight) {
+				return 0, 0, false
+			}
+			seenVP8X = true
+		case "ICCP":
+			if !seenVP8X || seenImage || seenICCP || flags&0x20 == 0 || chunkSize == 0 {
+				return 0, 0, false
+			}
+			seenICCP = true
+		case "EXIF":
+			if !seenVP8X || seenEXIF || flags&0x08 == 0 || chunkSize == 0 {
+				return 0, 0, false
+			}
+			seenEXIF = true
+		case "XMP ":
+			if !seenVP8X || seenXMP || flags&0x04 == 0 || chunkSize == 0 {
+				return 0, 0, false
+			}
+			seenXMP = true
+		case "VP8 ":
+			if seenImage || chunkSize < 10 {
+				return 0, 0, false
+			}
+			if !seenVP8X && chunkCount != 0 {
+				return 0, 0, false
+			}
+			if payload[0]&1 != 0 || payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+				return 0, 0, false
+			}
+			partitionSize := uint32(payload[0]>>5) | uint32(payload[1])<<3 | uint32(payload[2])<<11
+			if partitionSize == 0 || uint64(partitionSize) > chunkSize-10 {
+				return 0, 0, false
+			}
+			imageWidth = int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff)
+			imageHeight = int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff)
+			if !noteImageSizeAllowed(imageWidth, imageHeight) {
+				return 0, 0, false
+			}
+			seenImage = true
+		default:
+			return 0, 0, false
+		}
+		position = int(next)
+		chunkCount++
+	}
+	if !seenImage || (flags&0x20 != 0) != seenICCP || (flags&0x08 != 0) != seenEXIF || (flags&0x04 != 0) != seenXMP {
+		return 0, 0, false
+	}
+	if seenVP8X && (canvasWidth != imageWidth || canvasHeight != imageHeight) {
+		return 0, 0, false
+	}
+	return imageWidth, imageHeight, true
 }

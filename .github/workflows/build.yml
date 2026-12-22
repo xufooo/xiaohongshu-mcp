@@ -9,12 +9,49 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      GOTOOLCHAIN: local
     steps:
     - uses: actions/checkout@v4
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: "1.24"
+        go-version: "1.25.x"
+    - name: Independently verify module checksums
+      env:
+        GOPROXY: https://proxy.golang.org
+        GOSUMDB: sum.golang.org
+        GOPRIVATE: ""
+        GONOSUMDB: ""
+        GONOPROXY: ""
+        GOWORK: off
+        GOENV: off
+      run: |
+        set -eu
+        tmp="$(mktemp -d)"
+        trap 'chmod -R u+w "$tmp" && rm -rf "$tmp"' EXIT
+        mkdir "$tmp/work" "$tmp/modcache"
+        repo_sum="$PWD/go.sum"
+        export GOMODCACHE="$tmp/modcache"
+        cd "$tmp/work"
+        go mod init example.invalid/check
+        for spec in \
+          golang.org/x/image@v0.45.0 \
+          golang.org/x/sync@v0.22.0 \
+          golang.org/x/sys@v0.47.0 \
+          golang.org/x/text@v0.41.0
+        do
+          module="${spec%@*}"
+          version="${spec#*@}"
+          result="$(go mod download -json "$spec")"
+          sum="$(jq -er '.Sum' <<< "$result")"
+          gomod_sum="$(jq -er '.GoModSum' <<< "$result")"
+          grep -Fx "$module $version $sum" "$repo_sum"
+          grep -Fx "$module $version/go.mod $gomod_sum" "$repo_sum"
+        done
+    - name: Diagnose module tidy changes
+      continue-on-error: true
+      run: go mod tidy -diff
     - name: Set up Chrome for browser fixtures
       id: chrome
       uses: browser-actions/setup-chrome@v1
@@ -24,6 +61,7 @@ jobs:
       env:
         ROD_BROWSER_BIN: ${{ steps.chrome.outputs.chrome-path }}
       run: |
+        go mod verify
         go test -mod=readonly -timeout=20m ./...
         go test -mod=readonly -race -run 'TestTimedOutStartupKeepsSingleFactory|TestCanceledAcquireDoesNotTakeAvailableToken' ./browser
         go build -mod=readonly ./...
@@ -31,6 +69,8 @@ jobs:
 
   build:
     needs: verify
+    env:
+      GOTOOLCHAIN: local
     strategy:
       matrix:
         goos: [linux, darwin, windows]
@@ -50,7 +90,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: "1.24"
+        go-version: "1.25.x"
     - name: Build
       run: |
         export GOOS=${{ matrix.goos }}

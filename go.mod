@@ -1,6 +1,6 @@
 module github.com/xpzouying/xiaohongshu-mcp
 
-go 1.24.0
+go 1.25.0
 
 // 官方 v0.4.0 Cleanup 仍无期限，保留本地 bounded wrapper。
 replace github.com/xpzouying/headless_browser => ./third_party/headless_browser
@@ -16,6 +16,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/ulikunitz/xz v0.5.15
 	github.com/xpzouying/headless_browser v0.4.0
+	golang.org/x/image v0.45.0
 )
 
 require (
@@ -54,8 +55,9 @@ require (
 	golang.org/x/crypto v0.23.0 // indirect
 	golang.org/x/net v0.25.0 // indirect
 	golang.org/x/oauth2 v0.34.0 // indirect
-	golang.org/x/sys v0.40.0 // indirect
-	golang.org/x/text v0.15.0 // indirect
+	golang.org/x/sync v0.22.0 // indirect
+	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/text v0.41.0 // indirect
 	google.golang.org/protobuf v1.34.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

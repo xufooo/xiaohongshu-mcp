@@ -51,7 +51,7 @@ reply_notification
 
 `load_note_media` 仅限 MCP：`{"session_id":"当前会话","note_id":"data.note.note_id 的值","image_index":1}`。按 `open_note` 的 `data.note.imageList` 原顺序从 1 计数。目标笔记身份、图文类型及指定序号图片的 URL 必须与页面实时状态一致；缺失或无法确认时拒绝交付。成功返回文本和一个 JPEG ImageContent，需客户端支持图片块。不会刷新页面、恢复原图显示或改变评论游标；继续评论时传入原 cursor。视频不支持，不返回封面。
 
-仅直连 `sns-webpic-qc.xhscdn.com` 公网 IPv4 HTTPS，不带登录凭据或跟随重定向；全局 URL 拦截规则生效或配置代理时拒绝。状态核对始终使用页面原始图片 URL；仅以 `http://sns-webpic-qc.xhscdn.com/` 开头的地址会在下载边界单向升级为 HTTPS，路径和查询参数保持不变，其他 HTTP 地址拒绝下载。单次 15 秒上下文，单张 JPEG/PNG 输入最多 4 MiB、600 万像素、边长 49–8192；输出最长边 1280、最多 2 MiB。限制不含浏览器自身流量，不保证打开时零下载。
+仅直连 `sns-webpic-qc.xhscdn.com` 公网 IPv4 HTTPS，不带登录凭据或跟随重定向；全局 URL 拦截规则生效或配置代理时拒绝。状态核对始终使用页面原始图片 URL；仅以 `http://sns-webpic-qc.xhscdn.com/` 开头的地址会在下载边界单向升级为 HTTPS，路径和查询参数保持不变，其他 HTTP 地址拒绝下载。单次 15 秒上下文，单张 JPEG/PNG/静态 WebP 输入最多 4 MiB、600 万像素、边长 49–8192；WebP 仅支持静态 VP8，拒绝 VP8L、透明图和动画。统一转为 JPEG，输出最长边 1280、最多 2 MiB。限制不含浏览器自身流量，不保证打开时零下载。
 
 最小调用链：
 
