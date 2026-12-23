@@ -3484,6 +3484,8 @@ func releaseAndCloseWithWatchdog(manager *browser.Manager, page *hrod.Page, cont
 }
 
 type loginCoverClient struct {
+	session string
+	rules   json.RawMessage
 	methods []string
 	urls    []string
 	metrics json.RawMessage
@@ -3492,7 +3494,7 @@ type loginCoverClient struct {
 	after   func()
 }
 
-func (c *loginCoverClient) Call(_ context.Context, _, method string, params interface{}) ([]byte, error) {
+func (c *loginCoverClient) Call(_ context.Context, session, method string, params interface{}) ([]byte, error) {
 	c.methods = append(c.methods, method)
 	if method == "Emulation.setDeviceMetricsOverride" {
 		data, err := json.Marshal(params)
@@ -3517,6 +3519,7 @@ func (c *loginCoverClient) Call(_ context.Context, _, method string, params inte
 			return nil, err
 		}
 		c.urls = req.URLs
+		c.session, c.rules = session, data
 	}
 	return nil, nil
 }
@@ -3541,6 +3544,52 @@ func TestLimitLoginCovers(t *testing.T) {
 	}
 }
 
+func TestHomeCoverBlockRestore(t *testing.T) {
+	t.Setenv("XHS_LOW_RESOURCE", "1")
+	t.Setenv("XHS_EXPERIMENT_HOME_COVER_BLOCK", "1")
+	for _, key := range []string{"XHS_BROWSER_BLOCK_URLS", "XHS_BROWSE_IMAGE_HOSTS"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, video := range []string{"video.example", "-"} {
+		t.Setenv("XHS_BROWSE_VIDEO_HOSTS", video)
+		c := &loginCoverClient{}
+		restore, err := limitBrowseSessionMedia(context.Background(), c, "page-1")
+		if err != nil || restore == nil {
+			t.Fatalf("install: %v", err)
+		}
+		want := `[]`
+		if video != "-" {
+			want = `["https://video.example/*.mp4","https://video.example/*.mp4?*"]`
+		}
+		if c.session != "page-1" || string(c.rules) != `{"urlPatterns":[{"block":true,"urlPattern":"https://sns-webpic-qc.xhscdn.com/*!nc_n_webp_mw_1"}],"urls":`+want+`}` {
+			t.Fatalf("install: %s", c.rules)
+		}
+		if err := restore(); err != nil || c.session != "page-1" || string(c.rules) != `{"urls":`+want+`}` {
+			t.Fatalf("restore: %s %v", c.rules, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &loginCoverClient{}
+	restore, err := limitBrowseSessionMedia(ctx, c, "page-2")
+	cancel()
+	if err != nil || restore == nil || !errors.Is(restore(), context.Canceled) || len(c.methods) != 2 {
+		t.Fatalf("cancel: %v %v", err, c.methods)
+	}
+	for _, key := range []string{"XHS_BROWSE_IMAGE_HOSTS", "XHS_BROWSER_BLOCK_URLS", "XHS_EXPERIMENT_HOME_COVER_BLOCK"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			c := &loginCoverClient{}
+			if restore, err := limitBrowseSessionMedia(context.Background(), c, "page-3"); err != nil || restore != nil || len(c.methods) != 0 {
+				t.Fatalf("override: %v %v", err, c.methods)
+			}
+		})
+	}
+}
+
 func TestLimitBrowseSessionMedia(t *testing.T) {
 	previous, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS")
 	t.Cleanup(func() {
@@ -3560,7 +3609,7 @@ func TestLimitBrowseSessionMedia(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err != nil {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil {
 		t.Fatal(err)
 	}
 	wantURLs := []string{
@@ -3576,7 +3625,7 @@ func TestLimitBrowseSessionMedia(t *testing.T) {
 	t.Setenv("XHS_BROWSE_IMAGE_HOSTS", "img.example")
 	t.Setenv("XHS_BROWSE_VIDEO_HOSTS", " SNS-VIDEO-V6.XHSCdn.com, custom.example, sns-video-v6.xhscdn.com ")
 	client = &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err != nil {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil {
 		t.Fatal(err)
 	}
 	wantURLs = []string{
@@ -3592,7 +3641,7 @@ func TestLimitBrowseSessionMedia(t *testing.T) {
 
 	t.Setenv("XHS_BROWSE_VIDEO_HOSTS", "-")
 	client = &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err != nil || !reflect.DeepEqual(client.urls, []string{"https://img.example/*"}) {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil || !reflect.DeepEqual(client.urls, []string{"https://img.example/*"}) {
 		t.Fatalf("image-only filter: %+v err=%v", client, err)
 	}
 
@@ -3600,27 +3649,27 @@ func TestLimitBrowseSessionMedia(t *testing.T) {
 	for _, value := range []string{"", "  ", "-"} {
 		t.Setenv("XHS_BROWSE_VIDEO_HOSTS", value)
 		client = &loginCoverClient{}
-		if err := limitBrowseSessionMedia(context.Background(), client); err != nil || len(client.methods) != 0 {
+		if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil || len(client.methods) != 0 {
 			t.Fatalf("disabled hosts %q: methods=%v err=%v", value, client.methods, err)
 		}
 	}
 
 	t.Setenv("XHS_BROWSE_VIDEO_HOSTS", "*.xhscdn.com")
 	client = &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err == nil || len(client.methods) != 0 {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err == nil || len(client.methods) != 0 {
 		t.Fatalf("invalid host must fail before CDP calls: methods=%v err=%v", client.methods, err)
 	}
 
 	t.Setenv("XHS_BROWSE_VIDEO_HOSTS", "custom.example")
 	t.Setenv("XHS_BROWSE_IMAGE_HOSTS", "img.example,*.example")
 	client = &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err == nil || len(client.methods) != 0 {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err == nil || len(client.methods) != 0 {
 		t.Fatalf("invalid image host: methods=%v err=%v", client.methods, err)
 	}
 
 	t.Setenv("XHS_LOW_RESOURCE", "0")
 	client = &loginCoverClient{}
-	if err := limitBrowseSessionMedia(context.Background(), client); err != nil || len(client.methods) != 0 {
+	if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil || len(client.methods) != 0 {
 		t.Fatalf("non-low-resource profile: methods=%v err=%v", client.methods, err)
 	}
 
@@ -3628,7 +3677,7 @@ func TestLimitBrowseSessionMedia(t *testing.T) {
 	for _, value := range []string{"", "-", "https://custom.example/*.mp4"} {
 		t.Setenv("XHS_BROWSER_BLOCK_URLS", value)
 		client = &loginCoverClient{}
-		if err := limitBrowseSessionMedia(context.Background(), client); err != nil || len(client.methods) != 0 {
+		if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err != nil || len(client.methods) != 0 {
 			t.Fatalf("explicit override %q: methods=%v err=%v", value, client.methods, err)
 		}
 	}
@@ -3654,13 +3703,13 @@ func TestLimitBrowseSessionMediaFailureAndCancellation(t *testing.T) {
 	}
 	for _, method := range []string{"Network.enable", "Network.setBlockedURLs"} {
 		client := &loginCoverClient{failOn: method, err: errors.New("CDP failed")}
-		if err := limitBrowseSessionMedia(context.Background(), client); err == nil {
+		if _, err := limitBrowseSessionMedia(context.Background(), client, ""); err == nil {
 			t.Fatalf("%s failure was ignored", method)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &loginCoverClient{after: cancel}
-	if err := limitBrowseSessionMedia(ctx, client); !errors.Is(err, context.Canceled) {
+	if _, err := limitBrowseSessionMedia(ctx, client, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled setup error = %v", err)
 	}
 	if !reflect.DeepEqual(client.methods, []string{"Network.enable"}) {

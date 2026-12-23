@@ -95,18 +95,38 @@ func TestSafePublishURLRedactsSensitiveParts(t *testing.T) {
 	}
 }
 
-func TestReadyProgressIgnoresUnrelatedPageDecoration(t *testing.T) {
-	base := xhsReadyProbe{URL: ExploreURL, AppCount: 1, ReadyState: "interactive"}
-	decorated := base
-	decorated.Title = "animated title"
-	decorated.ScrollY = 200
-	decorated.StateFragment = "unrelated state"
-	if readyProgressFingerprint(base) != readyProgressFingerprint(decorated) {
-		t.Fatal("decoration reset business progress")
+func TestWaitSlowProbeRequiresStableWindow(t *testing.T) {
+	client := &currentPageURLCDPClient{
+		runtimeResponses: [][]byte{
+			runtimeEvaluateStringResponse(t, `{"reason":"max","mutations":0}`),
+			runtimeEvaluateStringResponse(t, `{"reason":"max","mutations":0}`),
+		},
 	}
-	decorated.HomeFeedCount = 1
-	if readyProgressFingerprint(base) == readyProgressFingerprint(decorated) {
-		t.Fatal("feed loading did not advance business progress")
+	session := newCurrentPageURLSession(t, client)
+	clock := time.Unix(0, 0)
+	var stability xhsReadyStability
+	calls := 0
+	err := waitForConditionWithClock(waitRound{
+		Kind:    "ready:" + string(XHSReadyHomeSearch),
+		Page:    session.page,
+		Ceiling: 2 * time.Minute,
+		Probe: func() (string, bool, error) {
+			calls++
+			switch calls {
+			case 1:
+				clock = clock.Add(54 * time.Second)
+			case 2:
+				clock = clock.Add(2999 * time.Millisecond)
+			case 3:
+				clock = clock.Add(time.Millisecond)
+			default:
+				t.Fatalf("unexpected probe count: %d", calls)
+			}
+			return "", xhsReadyDecision(XHSReadyHomeSearch, &stability, clock, true), nil
+		},
+	}, func() time.Time { return clock })
+	if err != nil || calls != 3 {
+		t.Fatalf("54s slow probe must still require the full stability window: calls=%d err=%v", calls, err)
 	}
 }
 

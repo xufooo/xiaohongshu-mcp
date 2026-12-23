@@ -157,7 +157,7 @@ func WaitForXHSReady(page *hrod.Page, opts XHSReadyOptions) error {
 				return "", false, fatalWait(fmt.Errorf("页面出现风险信号: %s; %s", probe.RiskText, formatXHSReadyProbe(probe)))
 			}
 			ready := isXHSReady(probe, opts.Kind, opts.FeedID, false)
-			return readyProgressFingerprint(probe), xhsReadyDecision(opts.Kind, &stability, time.Now(), ready), nil
+			return "", xhsReadyDecision(opts.Kind, &stability, time.Now(), ready), nil
 		},
 		OnReady: func() { probeWatchdogSelectors(page, opts) },
 		OnExhausted: func() error {
@@ -428,13 +428,6 @@ func inferXHSReadyKindFromURL(rawURL string) XHSReadyKind {
 	default:
 		return XHSReadyHome
 	}
-}
-
-func readyProgressFingerprint(probe xhsReadyProbe) string {
-	probe.Title = ""
-	probe.ScrollY = 0
-	probe.StateFragment = ""
-	return formatXHSReadyProbe(probe)
 }
 
 func formatXHSReadyProbe(probe xhsReadyProbe) string {

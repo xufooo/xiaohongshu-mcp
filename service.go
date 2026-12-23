@@ -707,26 +707,28 @@ func limitLoginCovers(page proto.Client) error {
 	return (proto.NetworkSetBlockedURLs{Urls: []string{"*://sns-webpic-*.xhscdn.com/*"}}).Call(page)
 }
 
-func limitBrowseSessionMedia(ctx context.Context, page proto.Client) error {
+func limitBrowseSessionMedia(ctx context.Context, page proto.Client, sessionID string) (func() error, error) {
 	if !configs.LowResourceProfile() {
-		return nil
+		return nil, nil
 	}
 	if _, configured := os.LookupEnv("XHS_BROWSER_BLOCK_URLS"); configured {
-		return nil
+		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	videos, err := configs.BrowseVideoHosts()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	images, err := configs.BrowseImageHosts()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(videos) == 0 && len(images) == 0 {
-		return nil
+	_, explicitImages := os.LookupEnv("XHS_BROWSE_IMAGE_HOSTS")
+	temporary := !explicitImages && os.Getenv("XHS_EXPERIMENT_HOME_COVER_BLOCK") == "1"
+	if !temporary && len(videos) == 0 && len(images) == 0 {
+		return nil, nil
 	}
 	urls := make([]string, 0, len(videos)*2+len(images))
 	for _, host := range videos {
@@ -736,15 +738,32 @@ func limitBrowseSessionMedia(ctx context.Context, page proto.Client) error {
 		urls = append(urls, "https://"+host+"/*")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := (proto.NetworkEnable{}).Call(page); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !temporary {
+		return nil, (proto.NetworkSetBlockedURLs{Urls: urls}).Call(page)
+	}
+	set := func(params map[string]any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := page.Call(ctx, sessionID, "Network.setBlockedURLs", params)
 		return err
 	}
-	return (proto.NetworkSetBlockedURLs{Urls: urls}).Call(page)
+	restore := func() error { return set(map[string]any{"urls": urls}) }
+	return restore, set(map[string]any{
+		"urls": urls,
+		"urlPatterns": []map[string]any{{
+			"urlPattern": "https://sns-webpic-qc.xhscdn.com/*!nc_n_webp_mw_1",
+			"block":      true,
+		}},
+	})
 }
 
 func prepareLoginPage(ctx context.Context, page proto.Client) error {
@@ -1655,7 +1674,12 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 		return nil, err
 	}
 
-	if err := limitBrowseSessionMedia(ctx, page.Rod.Context(ctx)); err != nil && ctx.Err() == nil {
+	restore, filterErr := limitBrowseSessionMedia(ctx, page.Rod.Context(ctx), string(page.Rod.SessionID))
+	if filterErr != nil && restore != nil {
+		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
+		return nil, errors.Join(filterErr, releaseErr)
+	}
+	if err := filterErr; err != nil && ctx.Err() == nil {
 		logrus.WithError(err).Warn("browse session media filtering unavailable")
 	}
 	if err := ctx.Err(); err != nil {
@@ -1670,6 +1694,12 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 		return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)
 	}
 
+	if restore != nil {
+		if err := errors.Join(restore(), ctx.Err()); err != nil {
+			releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
+			return nil, errors.Join(fmt.Errorf("恢复浏览资源规则失败: %w", err), releaseErr)
+		}
+	}
 	result, err = s.registerReadyBrowseSession(ctx, page, s.browserManager.Release, s.browserManager.UpdateOwner)
 	if err == nil && result != nil && result.Session != nil {
 		logrus.Debugf("start_page phase=created session_id=%s target_id=%s", result.Session.ID, page.Rod.TargetID)
