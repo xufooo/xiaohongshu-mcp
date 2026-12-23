@@ -3580,6 +3580,124 @@ func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
 	})
 }
 
+func TestNoteOpenCentersAnchorAfterWheelMakesNoProgress(t *testing.T) {
+	const feedID = "feed-1"
+	page := navigateFixturePage(t)
+	server := navigateFixtureServer(t, new(atomic.Int32))
+	if err := page.Rod.Navigate(server.URL + "/explore/" + feedID); err != nil {
+		t.Fatalf("导航滚动回退 fixture: %v", err)
+	}
+	if err := page.Rod.WaitLoad(); err != nil {
+		t.Fatalf("等待滚动回退 fixture 加载: %v", err)
+	}
+	if err := page.Rod.SetDocumentContent(realCommentPagingHTML); err != nil {
+		t.Fatalf("设置滚动回退 fixture DOM: %v", err)
+	}
+	if _, err := page.Rod.Eval(`(feedID) => {
+		const selector = "section.note-item a.cover.mask.ld";
+		for (const anchor of document.querySelectorAll(selector)) {
+			if ((anchor.getAttribute("href") || "").includes(feedID) || (anchor.dataset.feedId || "").includes(feedID)) {
+				anchor.closest("section.note-item")?.remove();
+			}
+		}
+		const state = {nativeCalls: 0, wheelEvents: 0, scrollTop: 0, centered: false, clicks: 0, blockCenter: true};
+		const scroller = document.createElement("div");
+		scroller.style.cssText = "position:fixed;top:100px;left:10px;width:320px;height:120px;overflow-y:auto;z-index:2147483646";
+		const content = document.createElement("div");
+		content.style.cssText = "position:relative;height:1000px";
+		const section = document.createElement("section");
+		section.className = "note-item";
+		section.style.cssText = "position:absolute;top:600px;left:0;width:220px;height:100px";
+		const anchor = document.createElement("a");
+		anchor.className = "cover mask ld";
+		anchor.href = "/search_result?feed_id=" + feedID;
+		anchor.dataset.feedId = feedID;
+		anchor.style.cssText = "display:block;width:200px;height:80px";
+		anchor.textContent = "target";
+		anchor.addEventListener("click", (event) => {
+			event.preventDefault();
+			state.clicks++;
+		});
+		const originalScrollIntoView = anchor.scrollIntoView.bind(anchor);
+		anchor.scrollIntoView = (options) => {
+			state.nativeCalls++;
+			originalScrollIntoView(options);
+			state.scrollTop = scroller.scrollTop;
+			const rect = anchor.getBoundingClientRect();
+			const bounds = scroller.getBoundingClientRect();
+			state.centered = Math.abs(rect.top + rect.height / 2 - bounds.top - scroller.clientHeight / 2) < 2;
+			if (state.blockCenter) {
+				const blocker = document.createElement("div");
+				blocker.style.cssText = "position:fixed;left:" + (rect.left + rect.width / 2 - 5) + "px;top:" + (rect.top + rect.height / 2 - 5) + "px;width:10px;height:10px;z-index:2147483647";
+				document.body.appendChild(blocker);
+				window.__noteOpenScrollFallbackBlocker = blocker;
+			}
+		};
+		scroller.addEventListener("wheel", (event) => {
+			state.wheelEvents++;
+			event.preventDefault();
+		}, {passive: false});
+		section.appendChild(anchor);
+		content.appendChild(section);
+		scroller.appendChild(content);
+		document.body.appendChild(scroller);
+		window.__noteOpenScrollFallback = state;
+	}`, feedID); err != nil {
+		t.Fatalf("安装滚动回退夹具失败: %v", err)
+	}
+
+	action := NewNoteOpenActionWithState(page, nil)
+	if err := action.OpenFromCards(context.Background(), &evalTimeoutCounter{}, feedID, ""); err == nil || !strings.Contains(err.Error(), "center_miss") {
+		t.Fatalf("中心点被遮挡时应明确报告 center_miss: %v", err)
+	}
+
+	type scrollFallbackState struct {
+		NativeCalls int     `json:"nativeCalls"`
+		WheelEvents int     `json:"wheelEvents"`
+		ScrollTop   float64 `json:"scrollTop"`
+		Centered    bool    `json:"centered"`
+		Clicks      int     `json:"clicks"`
+	}
+	readState := func() scrollFallbackState {
+		t.Helper()
+		result, err := page.Rod.Eval(`() => JSON.stringify(window.__noteOpenScrollFallback)`)
+		if err != nil || result == nil {
+			t.Fatalf("读取滚动回退结果失败: result=%v err=%v", result, err)
+		}
+		var state scrollFallbackState
+		if err := json.Unmarshal([]byte(result.Value.Str()), &state); err != nil {
+			t.Fatalf("解析滚动回退结果失败: %v", err)
+		}
+		return state
+	}
+	state := readState()
+	if state.NativeCalls != 1 || state.WheelEvents == 0 || state.ScrollTop <= 0 || !state.Centered || state.Clicks != 0 {
+		t.Fatalf("center_miss 时应已居中且零点击: %+v", state)
+	}
+	if _, err := page.Rod.Eval(`() => {
+		window.__noteOpenScrollFallback.blockCenter = false;
+		window.__noteOpenScrollFallbackBlocker?.remove();
+		window.__noteOpenScrollFallbackBlocker = null;
+	}`); err != nil {
+		t.Fatalf("移除中心点遮挡失败: %v", err)
+	}
+	counter := &evalTimeoutCounter{}
+	anchor, err := findFeedCardAnchor(context.Background(), page, counter, feedID)
+	if err != nil {
+		t.Fatalf("无遮挡时重新查找目标 anchor 失败: %v", err)
+	}
+	if err := validateFeedCardClickPoint(anchor); err != nil {
+		t.Fatalf("无遮挡时中心点应命中目标 anchor: %v", err)
+	}
+	if err := anchor.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		t.Fatalf("无遮挡时单击目标 anchor 失败: %v", err)
+	}
+	state = readState()
+	if state.Clicks != 1 {
+		t.Fatalf("无遮挡成功路径应且仅应单击一次: %+v", state)
+	}
+}
+
 func TestDetailURLMatchesFeedIDStrict(t *testing.T) {
 	id := "5f4d8e7b00000000010001a2"
 	cases := []struct {

@@ -40,7 +40,13 @@ func (a *NoteOpenAction) OpenFromCards(ctx context.Context, counter *evalTimeout
 			}
 			anchor, err = findFeedCardAnchor(ctx, page, counter, feedID)
 			if err == nil {
-				err = anchor.ScrollIntoView()
+				_, err = anchor.Eval(`() => {
+					this.scrollIntoView({
+						block: "center",
+						inline: "nearest",
+						behavior: "instant"
+					})
+				}`)
 			}
 			if err != nil {
 				return fmt.Errorf("点击前滚动到目标 anchor 失败: %w", err)
