@@ -454,6 +454,186 @@ func TestSearchBatchFailedKeywordReplacementInvalidatesPreviousResults(t *testin
 	}
 }
 
+func TestSearchBatchWithAIStageFailuresUseRealCallChain(t *testing.T) {
+	cases := []struct {
+		name           string
+		targetErrAt    int
+		targetErr      error
+		collectionErr  error
+		stage          string
+		targetCalls    int
+		collections    int
+		aiProbes       int
+	}{
+		{name: "preflight route", targetErrAt: 1, targetErr: context.DeadlineExceeded, stage: "search.preflight_route", targetCalls: 1},
+		{name: "route", targetErrAt: 2, targetErr: context.DeadlineExceeded, stage: "search.route", targetCalls: 2},
+		{name: "collect", collectionErr: context.DeadlineExceeded, stage: "search.collect", targetCalls: 2, collections: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{
+				feedBatch:     true,
+				searchRoute:   true,
+				searchKeyword: "new",
+			}
+			session := newFocusedSearchBatchSession(t, client)
+			client.targetCalls = 0
+			client.collections = 0
+			client.aiProbes = 0
+			client.targetErrAt = tc.targetErrAt
+			client.targetErr = tc.targetErr
+			client.collectionErr = tc.collectionErr
+			result, next, more, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+			if err == nil || err.Error() != tc.stage+": context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("real search call returned wrong stage: result=%+v next=%v more=%t err=%v", result, next, more, err)
+			}
+			if result.Feeds != nil || result.AIChat != nil || next != nil || more {
+				t.Fatalf("failed AI search returned partial results: result=%+v next=%v more=%t", result, next, more)
+			}
+			if client.targetCalls != tc.targetCalls || client.collections != tc.collections || client.aiProbes != tc.aiProbes {
+				t.Fatalf("wrong call path: targets=%d collections=%d AI probes=%d", client.targetCalls, client.collections, client.aiProbes)
+			}
+			assertFocusedSearchResults(t, session, false)
+			if len(session.opToken) != 1 {
+				t.Fatal("failed staged search did not release the operation token")
+			}
+		})
+	}
+}
+
+func TestSearchBatchWithAILocalProbeTimeoutCommitsResults(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "new"}
+	session := newFocusedSearchBatchSession(t, client)
+	client.targetCalls = 0
+	client.collections = 0
+	client.aiProbes = 0
+	client.aiProbeErr = context.DeadlineExceeded
+	result, next, more, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || len(result.Feeds) != 1 || result.Feeds[0].ID != "a" || result.AIChat != nil || next == nil || !more {
+		t.Fatalf("local AI timeout did not return the collected batch: result=%+v next=%v more=%t err=%v", result, next, more, err)
+	}
+	if client.targetCalls != 2 || client.collections != 1 || client.aiProbes != 1 {
+		t.Fatalf("wrong call path: targets=%d collections=%d AI probes=%d", client.targetCalls, client.collections, client.aiProbes)
+	}
+	session.mu.Lock()
+	keyword := session.searchKeyword
+	resultCount := len(session.semanticResultsLocked())
+	nextResultIndex := session.nextResultIndex
+	session.mu.Unlock()
+	if keyword != "new" || resultCount != 1 || nextResultIndex != 1 {
+		t.Fatalf("new search was not committed: keyword=%q results=%d nextResultIndex=%d", keyword, resultCount, nextResultIndex)
+	}
+	if got, err := session.resolveResult("0"); err != nil || got.ID != "a" {
+		t.Fatalf("new result index was not committed: feed=%+v err=%v", got, err)
+	}
+	if _, err := session.resolveResult("old-0"); err == nil {
+		t.Fatal("successful replacement retained an old note ID reference")
+	}
+	if len(session.opToken) != 1 {
+		t.Fatal("successful search did not release the operation token")
+	}
+}
+
+func TestSearchBatchWithAITimeoutStages(t *testing.T) {
+	deadlineContext := func() (context.Context, context.CancelFunc) {
+		return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	}
+
+	t.Run("begin", func(t *testing.T) {
+		session := newFocusedSearchBatchSession(t, &searchP0CDPClient{})
+		ctx, cancel := deadlineContext()
+		defer cancel()
+		_, _, _, err := session.SearchBatchWithAI(ctx, "new", nil, nil, 1)
+		if err == nil || err.Error() != "search.begin: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) || len(session.opToken) != 1 {
+			t.Fatalf("begin deadline stage mismatch: err=%v token=%d", err, len(session.opToken))
+		}
+	})
+
+	t.Run("AI read parent deadline", func(t *testing.T) {
+		session := newFocusedSearchBatchSession(t, &searchP0CDPClient{})
+		ctx, cancel := deadlineContext()
+		defer cancel()
+		reply, err := readAIResponseFromState(ctx, session.page.Context(ctx), &evalTimeoutCounter{}, nil)
+		if reply != nil || err != context.DeadlineExceeded {
+			t.Fatalf("AI read did not propagate parent deadline: reply=%+v err=%v", reply, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name               string
+		markTimeoutStages  bool
+		wantStage          bool
+	}{
+		{name: "UI entry marked", markTimeoutStages: true, wantStage: true},
+		{name: "UI entry unmarked", markTimeoutStages: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := deadlineContext()
+			defer cancel()
+			err := NewSearchAction(nil).searchByUI(ctx, nil, &evalTimeoutCounter{}, "new", "about:blank", tc.markTimeoutStages)
+			if tc.wantStage {
+				if err == nil || err.Error() != "search.ui_entry: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("marked UI entry deadline mismatch: %v", err)
+				}
+			} else if err != context.DeadlineExceeded {
+				t.Fatalf("unmarked UI entry changed deadline error: %v", err)
+			}
+		})
+	}
+
+	t.Run("end signal", func(t *testing.T) {
+		client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "new"}
+		session := newFocusedSearchBatchSession(t, client)
+		client.targetCalls = 0
+		client.collections = 0
+		client.endSignalErr = context.DeadlineExceeded
+		result, next, more, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 5)
+		if err == nil || err.Error() != "search.end_signal: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) || result.Feeds != nil || next != nil || more || len(session.opToken) != 1 {
+			t.Fatalf("end-signal deadline stage mismatch: result=%+v next=%v more=%t err=%v", result, next, more, err)
+		}
+		if result.AIChat != nil || client.targetCalls != 2 || client.collections != 1 {
+			t.Fatalf("end-signal failure returned AI or skipped real collection: result=%+v targets=%d collections=%d", result, client.targetCalls, client.collections)
+		}
+		assertFocusedSearchResults(t, session, false)
+	})
+
+	t.Run("finalize", func(t *testing.T) {
+		client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "new"}
+		session := newFocusedSearchBatchSession(t, client)
+		session.evalJS = func(context.Context, *hrod.Page, string) (*proto.RuntimeRemoteObject, error) {
+			return nil, context.DeadlineExceeded
+		}
+		result, next, more, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+		if err == nil || err.Error() != "search.finalize: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) || result.Feeds != nil || next != nil || more || len(session.opToken) != 1 {
+			t.Fatalf("finalize deadline stage mismatch: result=%+v next=%v more=%t err=%v", result, next, more, err)
+		}
+		if result.AIChat != nil {
+			t.Fatalf("finalize failure returned AI chat: %+v", result.AIChat)
+		}
+		assertFocusedSearchResults(t, session, false)
+	})
+
+	t.Run("non-AI first page", func(t *testing.T) {
+		session := newFocusedSearchBatchSession(t, &searchP0CDPClient{})
+		ctx, cancel := deadlineContext()
+		defer cancel()
+		_, _, _, err := session.SearchBatch(ctx, "new", nil, nil, 1)
+		if err != context.DeadlineExceeded {
+			t.Fatalf("non-AI first page was stage-marked: %v", err)
+		}
+	})
+
+	t.Run("AI continuation", func(t *testing.T) {
+		session := newFocusedSearchBatchSession(t, &searchP0CDPClient{})
+		ctx, cancel := deadlineContext()
+		defer cancel()
+		_, _, _, err := session.SearchBatchWithAI(ctx, "new", nil, &FeedCursor{}, 1)
+		if err != context.DeadlineExceeded {
+			t.Fatalf("AI continuation was stage-marked: %v", err)
+		}
+	})
+}
+
 func TestSearchBatchFailurePreservesResultsOutsideKeywordReplacement(t *testing.T) {
 	t.Run("same keyword", func(t *testing.T) {
 		failure := errors.New("same-keyword refresh failed")

@@ -1021,11 +1021,15 @@ func (s *BrowseSession) SearchBatchWithAI(ctx context.Context, keyword string, f
 }
 
 func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters []FilterOption, cursor *FeedCursor, maxItems int, includeAI bool) (result SearchPageResult, nextCursor *FeedCursor, hasMore bool, err error) {
+	markTimeoutStages := includeAI && cursor == nil
 	searchCtx, cancel := context.WithTimeout(ctx, sessionSearchTimeout)
 	defer cancel()
 
 	opCtx, err := s.beginLockedOperation(searchCtx, true)
 	if err != nil {
+		if markTimeoutStages {
+			err = searchDeadlineStage("search.begin", err)
+		}
 		return SearchPageResult{}, nil, false, err
 	}
 	finalized := false
@@ -1078,7 +1082,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		action := NewSearchAction(page.Context(opCtx))
 		var allFeeds []Feed
 		if includeAI {
-			searchResult, searchErr := action.Search(opCtx, keyword, filters...)
+			searchResult, searchErr := action.searchWithTimeoutStages(opCtx, keyword, filters...)
 			if searchErr != nil {
 				return SearchPageResult{}, nil, false, searchErr
 			}
@@ -1103,6 +1107,9 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		if !hasMore {
 			atEnd, endErr := hasEndSignal(page.Context(opCtx))
 			if endErr != nil {
+				if markTimeoutStages {
+					endErr = searchDeadlineStage("search.end_signal", endErr)
+				}
 				return SearchPageResult{}, nil, false, endErr
 			}
 			hasMore = !atEnd
@@ -1110,6 +1117,9 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		s.probeWatchdogSelectorsForKind(opCtx, XHSReadySearch, "")
 		finalized = true
 		if err := s.finalizeFeedBatch(opCtx); err != nil {
+			if markTimeoutStages {
+				err = searchDeadlineStage("search.finalize", err)
+			}
 			return SearchPageResult{}, nil, false, err
 		}
 		s.mu.Lock()

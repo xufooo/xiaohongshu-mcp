@@ -34,8 +34,11 @@ type searchP0CDPClient struct {
 	collectionErr        error
 	homeReadErr          error
 	aiProbeErr           error
+	endSignalErr         error
 	aiProbes             int
 	targetCalls          int
+	targetErrAt          int
+	targetErr            error
 	navigateErr          error
 }
 
@@ -67,6 +70,9 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		return []byte(`{}`), c.navigateErr
 	case "Target.getTargetInfo":
 		c.targetCalls++
+		if c.targetCalls == c.targetErrAt && c.targetErr != nil {
+			return nil, c.targetErr
+		}
 		if c.navigateErr != nil {
 			return []byte(`{"targetInfo":{"targetId":"target-1","url":"about:blank"}}`), nil
 		}
@@ -125,6 +131,9 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		if !ok {
 			raw, _ := json.Marshal(params)
 			_ = json.Unmarshal(raw, &request)
+		}
+		if c.endSignalErr != nil && strings.Contains(request.FunctionDeclaration, ".end-container, .no-more") {
+			return nil, c.endSignalErr
 		}
 		switch {
 		case c.feedBatch && strings.Contains(request.FunctionDeclaration, "window.__INITIAL_STATE__.feed"):

@@ -161,7 +161,22 @@ func NewSearchAction(page *hrod.Page) *SearchAction {
 	return &SearchAction{page: page}
 }
 
+func searchDeadlineStage(stage string, err error) error {
+	if err == context.DeadlineExceeded {
+		return fmt.Errorf("%s: %w", stage, err)
+	}
+	return err
+}
+
 func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...FilterOption) (SearchPageResult, error) {
+	return s.search(ctx, keyword, false, filters...)
+}
+
+func (s *SearchAction) searchWithTimeoutStages(ctx context.Context, keyword string, filters ...FilterOption) (SearchPageResult, error) {
+	return s.search(ctx, keyword, true, filters...)
+}
+
+func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, filters ...FilterOption) (SearchPageResult, error) {
 	if err := validateSearchFilterRequest(filters); err != nil {
 		return SearchPageResult{}, err
 	}
@@ -170,6 +185,9 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 	pageBeforeSearch := s.page.Context(ctx)
 	currentSearch, err := isCurrentSearchPage(pageBeforeSearch, keyword)
 	if err != nil {
+		if markTimeoutStages {
+			err = searchDeadlineStage("search.preflight_route", err)
+		}
 		return SearchPageResult{}, err
 	}
 	if !currentSearch {
@@ -184,7 +202,7 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 	}
 
 	searchCounter := &evalTimeoutCounter{}
-	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, filters...)
+	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, markTimeoutStages, filters...)
 	if err != nil {
 		return SearchPageResult{}, err
 	}
@@ -194,6 +212,9 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 	aiChat, err := readAIResponseFromState(ctx, page, postSearchCounter, previousAIState)
 	if err != nil {
 		if isFatalWaitError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if markTimeoutStages {
+				err = searchDeadlineStage("search.ai_read", err)
+			}
 			return SearchPageResult{}, err
 		}
 		logrus.WithError(err).Warn("读取搜索页 AI 回复失败")
@@ -203,7 +224,7 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 	return result, nil
 }
 
-func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, filters ...FilterOption) (*hrod.Page, []Feed, error) {
+func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, markTimeoutStages bool, filters ...FilterOption) (*hrod.Page, []Feed, error) {
 	// Validate before navigation. The tracked integration has no applied-filter
 	// or response-completion contract. Do not click or certify a filtered batch.
 	if err := validateSearchFilterRequest(filters); err != nil {
@@ -214,10 +235,13 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 	// 检查当前页面是否已在该关键词搜索结果上，是则跳过搜索
 	info, err := pageTargetInfo(ctx, page)
 	if err != nil {
+		if markTimeoutStages {
+			err = searchDeadlineStage("search.route", err)
+		}
 		return nil, nil, err
 	}
 	if !matchesSearchURL(info.URL, keyword) {
-		if err := s.searchByUI(ctx, page, counter, keyword, info.URL); err != nil {
+		if err := s.searchByUI(ctx, page, counter, keyword, info.URL, markTimeoutStages); err != nil {
 			return nil, nil, err
 		}
 		humanize.Delay(ctx, humanize.AfterNavigate)
@@ -225,6 +249,9 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 
 	feeds, err := s.collectResults(ctx, page, counter, nil)
 	if err != nil {
+		if markTimeoutStages {
+			err = searchDeadlineStage("search.collect", err)
+		}
 		return nil, nil, err
 	}
 	return page, feeds, nil
@@ -233,15 +260,18 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 // SearchFeedsOnly 仅返回笔记列表（不附带 AI 回复），供无需 AI 的搜索路径使用。
 func (s *SearchAction) SearchFeedsOnly(ctx context.Context, keyword string, filters ...FilterOption) ([]Feed, error) {
 	counter := &evalTimeoutCounter{}
-	_, feeds, err := s.searchFeeds(ctx, counter, keyword, filters...)
+	_, feeds, err := s.searchFeeds(ctx, counter, keyword, false, filters...)
 	if err != nil {
 		return nil, err
 	}
 	return feeds, nil
 }
 
-func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword, pageURL string) error {
+func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword, pageURL string, markTimeoutStages bool) error {
 	if err := ctx.Err(); err != nil {
+		if markTimeoutStages {
+			return searchDeadlineStage("search.ui_entry", err)
+		}
 		return err
 	}
 	searchSelector, err := prepareSearchPage(func() string { return pageURL }, page.Navigate)

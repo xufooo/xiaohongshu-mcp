@@ -121,3 +121,42 @@ func TestSearchDOMSignatureVisibleCardLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractSearchFeedsFromDOMSkipsNonNotesBeforeCardReads(t *testing.T) {
+	page := navigateFixturePage(t)
+	if err := page.Rod.SetDocumentContent(`<section class="note-item" data-model-type="hot_query" data-note-id="hot"><a href="/search_result"><span class="title">热词</span></a></section>
+		<section class="note-item" data-model-type="note" data-note-id="image"><a href="https://www.xiaohongshu.com/explore/image"><span class="title">图文</span></a></section>
+		<section class="note-item" data-model-type="live_v2" data-note-id="live"><a href="/live"><span class="title">直播</span></a></section>
+		<section class="note-item" data-model-type="note" data-note-type="video" data-note-id="video"><a href="https://www.xiaohongshu.com/explore/video"><span class="title">视频</span></a><video></video></section>`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := page.Rod.Eval(`() => {
+		const cards = document.querySelectorAll("section.note-item");
+		window.heavyReads = Array.from(cards, () => 0);
+		cards.forEach((card, index) => {
+			const querySelectorAll = card.querySelectorAll.bind(card);
+			card.querySelectorAll = selector => { window.heavyReads[index]++; return querySelectorAll(selector); };
+		});
+	}`); err != nil {
+		t.Fatal(err)
+	}
+
+	feeds, err := ExtractSearchFeedsFromDOM(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(feeds) != 2 || feeds[0].ID != "image" || feeds[0].Index != 1 || feeds[1].ID != "video" || feeds[1].Index != 3 || feeds[1].NoteCard.Type != "video" {
+		t.Fatalf("提取结果或原始索引不正确: %+v", feeds)
+	}
+	result, err := page.Rod.Eval(`() => JSON.stringify(window.heavyReads)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads []int
+	if err := json.Unmarshal([]byte(result.Value.Str()), &reads); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) != 4 || reads[0] != 0 || reads[2] != 0 || reads[1] == 0 || reads[3] == 0 {
+		t.Fatalf("卡片重型读取次数不正确: %v", reads)
+	}
+}

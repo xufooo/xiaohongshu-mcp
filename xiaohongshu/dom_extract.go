@@ -301,6 +301,7 @@ func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *eva
 
 		const cards = Array.from(document.querySelectorAll(selector));
 		const dom = cards.map((card, index) => {
+			if (card.dataset?.modelType !== "note") return null;
 			const links = Array.from(card.querySelectorAll("a[href]"));
 			const noteLink = links.find((a) => /\/(?:explore|discovery\/item)\//.test(a.href)) || links[0];
 			const href = noteLink?.href || "";
@@ -352,7 +353,7 @@ func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *eva
 					},
 				},
 			};
-		}).filter((feed) => feed.id || feed.noteCard.displayTitle);
+		}).filter((feed) => feed && (feed.id || feed.noteCard.displayTitle));
 		const feeds = includeState ? window.__INITIAL_STATE__?.search?.feeds : null;
 		const state = feeds?.value !== undefined ? feeds.value : (feeds?._value !== undefined ? feeds._value : feeds?._rawValue);
 		return JSON.stringify({ dom, state: Array.isArray(state) ? state : [] });
