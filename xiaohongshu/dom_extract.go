@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/errors"
@@ -231,7 +232,7 @@ func extractOpenedNoteCommentsFromDOM(ctx context.Context, page *hrod.Page, feed
 
 // ExtractSearchFeedsFromDOM 从渲染后的搜索/首页卡片提取笔记信息。
 func ExtractSearchFeedsFromDOM(page *hrod.Page) ([]Feed, error) {
-	sources, err := extractSearchFeedSources(page.Rod.GetContext(), page, nil, false)
+	sources, err := extractSearchFeedSources(page.Rod.GetContext(), page, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +247,7 @@ type searchFeedSources struct {
 	State []Feed `json:"state"`
 }
 
-func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool) (searchFeedSources, error) {
+func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, attempt *searchCollectAttempt) (searchFeedSources, error) {
 	result, err := evalJS(ctx, counter, page, `(selector, includeState) => {
 		const clean = (value) => (value || "").replace(/\s+/g, " ").trim();
 		const pickText = (root, selectors) => {
@@ -366,7 +367,17 @@ func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *eva
 	}
 
 	var sources searchFeedSources
-	if err := json.Unmarshal([]byte(result.Value.Str()), &sources); err != nil {
+	raw := result.Value.Str()
+	var start time.Time
+	if attempt != nil {
+		attempt.Bytes = len(raw)
+		start = time.Now()
+	}
+	err = json.Unmarshal([]byte(raw), &sources)
+	if attempt != nil {
+		attempt.ParseUS = time.Since(start).Microseconds()
+	}
+	if err != nil {
 		return searchFeedSources{}, fmt.Errorf("解析搜索结果失败: %w", err)
 	}
 	// 在「JSON → []Feed」的边界收口：DOM 与 state 两路都只保留笔记条目，

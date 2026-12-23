@@ -1,6 +1,7 @@
 package xiaohongshu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
@@ -31,6 +33,8 @@ type searchP0CDPClient struct {
 	searchKeyword        string
 	collections          int
 	homeCollectionResult string
+	searchResult         string
+	cancelCollection     context.CancelFunc
 	collectionErr        error
 	homeReadErr          error
 	aiProbeErr           error
@@ -108,11 +112,16 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
 		case c.feedBatch && strings.Contains(request.Expression, "includeState"):
 			c.collections++
+			if c.cancelCollection != nil {
+				c.cancelCollection()
+			}
 			if c.collectionErr != nil {
 				return nil, c.collectionErr
 			}
 			collectionResult := `{"dom":[{"id":"a","modelType":"note"},{"id":"b","modelType":"note"}],"state":[]}`
-			if !c.searchRoute && c.homeCollectionResult != "" {
+			if c.searchRoute && c.searchResult != "" {
+				collectionResult = c.searchResult
+			} else if !c.searchRoute && c.homeCollectionResult != "" {
 				collectionResult = c.homeCollectionResult
 			}
 			encoded, _ := json.Marshal(collectionResult)
@@ -211,6 +220,107 @@ func TestSelectorSearchInputCoversTextarea(t *testing.T) {
 	}
 	if strings.Contains(SelectorSearchInput, "textarea.search-input-ai") {
 		t.Fatalf("SelectorSearchInput must not include wrong class selector textarea.search-input-ai, got: %s", SelectorSearchInput)
+	}
+}
+
+func TestSearchCollectTiming(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true}
+	client.searchResult = `{"dom":[{"id":"a","modelType":"note"},{"id":"b","modelType":"note"}],"state":[{"id":"a","modelType":"note","noteCard":{"displayTitle":"` + strings.Repeat("标题", 2048) + `"}},{"modelType":"hot_query"}]}`
+	raw, _ := newSearchP0Element(t, client)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+	var attempts []searchCollectAttempt
+	feeds, err := collectSearchFeedsTimed(ctx, page, nil, &attempts)
+	if err != nil || len(feeds) != 2 || len(attempts) != 1 || client.collections != 1 {
+		t.Fatalf("unexpected collection: calls=%d attempts=%+v err=%v", client.collections, attempts, err)
+	}
+	a := attempts[0]
+	if a.Number != 1 || a.DOM != 2 || a.State != 1 || a.Bytes != len(client.searchResult) || a.BudgetMS <= 0 || a.Parent != "ok" || a.Result != "ok" || a.ParseUS <= 0 || a.ParseUS > a.ElapsedUS {
+		t.Fatalf("unexpected metrics: %+v", a)
+	}
+
+	client.collections = 0
+	client.collectionErr = fmt.Errorf("private: %w", context.DeadlineExceeded)
+	attempts = nil
+	_, err = collectSearchFeedsTimed(ctx, page, nil, &attempts)
+	if err != client.collectionErr || !errors.Is(err, context.DeadlineExceeded) || len(attempts) != 2 || attempts[1].Number != 2 || client.collections != 2 {
+		t.Fatalf("unexpected retry: %+v err=%v", attempts, err)
+	}
+	if searchCollectClass(err) != "deadline" || strings.Contains(fmt.Sprintf("%+v", attempts), "private") {
+		t.Fatal("expected redacted deadline")
+	}
+}
+
+func TestSearchCollectStopsOnCancellationOrFatal(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent, result string
+		failure, want        error
+	}{
+		{"parent canceled", "canceled", "canceled", context.DeadlineExceeded, context.Canceled},
+		{"fatal renderer", "ok", "fatal_renderer", ErrFatalRendererError, ErrFatalRendererError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := &searchP0CDPClient{feedBatch: true, searchRoute: true, collectionErr: tc.failure}
+			raw, _ := newSearchP0Element(t, client)
+			page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+			if tc.want == context.Canceled {
+				client.cancelCollection = cancel
+			}
+			var attempts []searchCollectAttempt
+			feeds, err := collectSearchFeedsTimed(ctx, page, nil, &attempts)
+			if !errors.Is(err, tc.want) || feeds != nil || client.collections != 1 || len(attempts) != 1 || attempts[0].Parent != tc.parent || attempts[0].Result != tc.result {
+				t.Fatalf("calls=%d attempts=%+v feeds=%v err=%v", client.collections, attempts, feeds, err)
+			}
+		})
+	}
+}
+
+func TestSearchCollectWrappedDeadlineAndLogRedaction(t *testing.T) {
+	const keyword = "private-query"
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: keyword}
+	session := newFocusedSearchBatchSession(t, client)
+	failure := fmt.Errorf("private-error https://private.invalid/private-body: %w", context.DeadlineExceeded)
+	client.collectionErr = failure
+	client.targetCalls, client.collections, client.aiProbes = 0, 0, 0
+	var output bytes.Buffer
+	logger := logrus.StandardLogger()
+	previous, level := logger.Out, logger.GetLevel()
+	defer logger.SetLevel(level)
+	defer logger.SetOutput(previous)
+	logger.SetOutput(&output)
+	logger.SetLevel(logrus.InfoLevel)
+	result, next, more, err := session.SearchBatchWithAI(context.Background(), keyword, nil, nil, 1)
+	logger.SetOutput(previous)
+	if err != failure || !errors.Is(err, context.DeadlineExceeded) || result.Feeds != nil || result.AIChat != nil || next != nil || more {
+		t.Fatalf("unexpected propagation: result=%+v next=%v more=%t err=%v", result, next, more, err)
+	}
+	if client.targetCalls != 2 || client.collections != 2 || client.aiProbes != 0 || len(session.opToken) != 1 {
+		t.Fatalf("targets=%d calls=%d probes=%d tokens=%d", client.targetCalls, client.collections, client.aiProbes, len(session.opToken))
+	}
+	assertFocusedSearchResults(t, session, false)
+	logs := output.String()
+	if strings.Count(logs, "search.collect before_ms=") != 1 || strings.Count(logs, "Result:deadline") != 2 || !strings.Contains(logs, "retried=true final=deadline") {
+		t.Fatalf("unexpected collection log: %s", logs)
+	}
+	success := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: keyword}
+	success.searchResult = `{"dom":[{"id":"private-id","modelType":"note","noteCard":{"displayTitle":"private-title","user":{"userId":"private-user"}}}],"state":[]}`
+	raw, _ := newSearchP0Element(t, success)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	output.Reset()
+	logger.SetOutput(&output)
+	feeds, err := NewSearchAction(page).SearchFeedsOnly(context.Background(), keyword)
+	logger.SetOutput(previous)
+	if err != nil || len(feeds) != 1 || success.collections != 1 || !strings.Contains(output.String(), "retried=false final=ok") {
+		t.Fatalf("unexpected successful search: calls=%d err=%v logs=%s", success.collections, err, output.String())
+	}
+	logs += output.String()
+	for _, secret := range []string{keyword, "private-error", "private.invalid", "private-body", "context deadline exceeded", "xiaohongshu.com", "private-id", "private-title", "private-user"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("log leaked %q", secret)
+		}
 	}
 }
 

@@ -177,6 +177,7 @@ func (s *SearchAction) searchWithTimeoutStages(ctx context.Context, keyword stri
 }
 
 func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, filters ...FilterOption) (SearchPageResult, error) {
+	started := time.Now()
 	if err := validateSearchFilterRequest(filters); err != nil {
 		return SearchPageResult{}, err
 	}
@@ -202,7 +203,7 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	}
 
 	searchCounter := &evalTimeoutCounter{}
-	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, markTimeoutStages, filters...)
+	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, markTimeoutStages, started, filters...)
 	if err != nil {
 		return SearchPageResult{}, err
 	}
@@ -224,7 +225,7 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	return result, nil
 }
 
-func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, markTimeoutStages bool, filters ...FilterOption) (*hrod.Page, []Feed, error) {
+func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, markTimeoutStages bool, started time.Time, filters ...FilterOption) (*hrod.Page, []Feed, error) {
 	// Validate before navigation. The tracked integration has no applied-filter
 	// or response-completion contract. Do not click or certify a filtered batch.
 	if err := validateSearchFilterRequest(filters); err != nil {
@@ -247,7 +248,7 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 		humanize.Delay(ctx, humanize.AfterNavigate)
 	}
 
-	feeds, err := s.collectResults(ctx, page, counter, nil)
+	feeds, err := s.collectResults(ctx, page, counter, nil, started)
 	if err != nil {
 		if markTimeoutStages {
 			err = searchDeadlineStage("search.collect", err)
@@ -260,7 +261,7 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 // SearchFeedsOnly 仅返回笔记列表（不附带 AI 回复），供无需 AI 的搜索路径使用。
 func (s *SearchAction) SearchFeedsOnly(ctx context.Context, keyword string, filters ...FilterOption) ([]Feed, error) {
 	counter := &evalTimeoutCounter{}
-	_, feeds, err := s.searchFeeds(ctx, counter, keyword, false, filters...)
+	_, feeds, err := s.searchFeeds(ctx, counter, keyword, false, time.Now(), filters...)
 	if err != nil {
 		return nil, err
 	}
@@ -907,15 +908,23 @@ func formatSearchInputProbe(probe searchInputProbe) string {
 	return string(data)
 }
 
-func (s *SearchAction) collectResults(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, pfs []pendingFilter) ([]Feed, error) {
+func (s *SearchAction) collectResults(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, pfs []pendingFilter, started time.Time) ([]Feed, error) {
 	if len(pfs) > 0 {
 		return nil, errSearchFiltersUnconfirmed
 	}
-	return collectSearchFeeds(ctx, page, counter)
+	beforeMS := time.Since(started).Milliseconds()
+	var attempts []searchCollectAttempt
+	feeds, err := collectSearchFeedsTimed(ctx, page, counter, &attempts)
+	logrus.Infof("search.collect before_ms=%d attempts=%+v retried=%t final=%s", beforeMS, attempts, len(attempts) > 1, searchCollectClass(err))
+	return feeds, err
 }
 
 func collectSearchFeeds(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter) ([]Feed, error) {
-	sources, sourceErr := extractSearchFeedSourcesWithRetry(ctx, page, counter, true)
+	return collectSearchFeedsTimed(ctx, page, counter, nil)
+}
+
+func collectSearchFeedsTimed(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, attempts *[]searchCollectAttempt) ([]Feed, error) {
+	sources, sourceErr := extractSearchFeedSourcesWithRetry(ctx, page, counter, true, attempts)
 	domFeeds, stateFeeds := sources.DOM, sources.State
 	domErr, stateErr := sourceErr, sourceErr
 	if sourceErr == nil && len(domFeeds) == 0 {
@@ -1565,10 +1574,52 @@ func matchesSearchURL(pageURL, keyword string) bool {
 	return err == nil && u.Query().Get("keyword") == keyword
 }
 
-func extractSearchFeedSourcesWithRetry(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool) (searchFeedSources, error) {
-	sources, err := extractSearchFeedSources(ctx, page, counter, includeState)
+type searchCollectAttempt struct {
+	Number, Bytes, DOM, State int
+	BudgetMS, ElapsedUS, ParseUS int64
+	Parent, Result string
+}
+
+func searchCollectClass(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case IsFatalRendererError(err):
+		return "fatal_renderer"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, xerrors.ErrNoFeeds):
+		return "no_feeds"
+	case isEvalTimeout(err):
+		return "timeout"
+	default:
+		return "other"
+	}
+}
+
+func extractSearchFeedSourcesWithRetry(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, attempts *[]searchCollectAttempt) (searchFeedSources, error) {
+	collect := func() (searchFeedSources, error) {
+		if attempts == nil {
+			return extractSearchFeedSources(ctx, page, counter, includeState, nil)
+		}
+		start := time.Now()
+		a := searchCollectAttempt{Number: len(*attempts) + 1, BudgetMS: -1}
+		if deadline, ok := ctx.Deadline(); ok {
+			a.BudgetMS = max(0, deadline.Sub(start).Milliseconds())
+		}
+		sources, err := extractSearchFeedSources(ctx, page, counter, includeState, &a)
+		a.ElapsedUS = time.Since(start).Microseconds()
+		a.Parent = searchCollectClass(ctx.Err())
+		a.Result = searchCollectClass(err)
+		a.DOM, a.State = len(sources.DOM), len(sources.State)
+		*attempts = append(*attempts, a)
+		return sources, err
+	}
+	sources, err := collect()
 	if err != nil && isEvalTimeout(err) && !IsFatalRendererError(err) && ctx.Err() == nil {
-		sources, err = extractSearchFeedSources(ctx, page, counter, includeState)
+		sources, err = collect()
 	}
 	return sources, err
 }

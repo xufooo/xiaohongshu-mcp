@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOmittedFiltersDoNotInventDefaultSelections(t *testing.T) {
@@ -52,7 +53,7 @@ func TestFilterArrayReplacementDoesNotConfirmAppliedConditions(t *testing.T) {
 	if _, err := evalJS(ctx, counter, page, `() => { window.__INITIAL_STATE__.search.feeds = [{id: 'same'}]; }`); err != nil {
 		t.Fatal(err)
 	}
-	feeds, err := NewSearchAction(page).collectResults(ctx, page, counter, []pendingFilter{{GroupLabel: "排序依据", OptionText: "最新"}})
+	feeds, err := NewSearchAction(page).collectResults(ctx, page, counter, []pendingFilter{{GroupLabel: "排序依据", OptionText: "最新"}}, time.Now())
 	if !errors.Is(err, errSearchFiltersUnconfirmed) || feeds != nil {
 		t.Fatalf("replacement certified unrelated results: feeds=%v err=%v", feeds, err)
 	}
