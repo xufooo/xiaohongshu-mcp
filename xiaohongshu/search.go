@@ -192,7 +192,7 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	}
 	if !currentSearch {
 		previousAIState = &aiStateProbe{}
-		probe, err := probeAIResponseState(ctx, pageBeforeSearch, preSearchCounter, "", -1)
+		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, preSearchCounter, "", -1)
 		if terminalFeedCollectionError(err) {
 			return SearchPageResult{}, err
 		}
@@ -1070,7 +1070,15 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 }
 
 func probeAIResponseState(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int) (aiStateProbe, error) {
-	result, err := evalJS(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit) => {
+	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, false)
+}
+
+func probeAIResponseStateForSearch(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int) (aiStateProbe, error) {
+	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, true)
+}
+
+func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int, preSearch bool) (aiStateProbe, error) {
+	result, err := evalJS(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit, preSearch) => {
 		const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 		const isObject = (value) => value !== null && typeof value === "object";
 
@@ -1174,13 +1182,24 @@ func probeAIResponseState(ctx context.Context, page *hrod.Page, counter *evalTim
 						return {
 							messageID,
 							textLength,
-							text: messageID !== previousDOMMessageID || textLength !== previousDOMTextLength ? text.slice(0, textLimit) : "",
+							text: !preSearch && (messageID !== previousDOMMessageID || textLength !== previousDOMTextLength) ? text.slice(0, textLimit) : "",
 						};
 					}
 				}
 				return {messageID: "", textLength: 0, text: ""};
 			} catch (e) { return {messageID: "", textLength: 0, text: ""}; }
 		})();
+
+		if (preSearch) {
+			if (roots.length === 0 && domAI.textLength === 0) return JSON.stringify({});
+			return JSON.stringify({
+				active: Boolean(pick("aiWendianActive", "wendianActive", "aiActive")),
+				search_round_id: project(pick("currentSearchRoundId", "searchRoundId")),
+				user_message_id: project(pick("currentUserMessageId", "userMessageId")),
+				dom_ai_message_id: domAI.messageID,
+				dom_ai_text_length: domAI.textLength,
+			});
+		}
 
 		// 实测（search_result_ai）：AI 答案与完成标志都在 conversation.activeConversation：
 		// rounds[last].aiMessage.text 流式增长；round.isComplete 与 aiMessage.isFinished 是页面自己的完成标志。
@@ -1215,7 +1234,7 @@ func probeAIResponseState(ctx context.Context, page *hrod.Page, counter *evalTim
 			dom_ai_text_length: domAI.textLength,
 			dom_ai_text: domAI.text,
 		});
-	}`, previousDOMMessageID, previousDOMTextLength, aiResponseTextLimit)
+	}`, previousDOMMessageID, previousDOMTextLength, aiResponseTextLimit, preSearch)
 	if err != nil {
 		return aiStateProbe{}, fmt.Errorf("提取搜索页 AI 状态失败: %w", err)
 	}

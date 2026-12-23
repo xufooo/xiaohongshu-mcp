@@ -36,6 +36,7 @@ type searchP0CDPClient struct {
 	aiProbeErr           error
 	endSignalErr         error
 	aiProbes             int
+	aiProbeExpressions   []string
 	targetCalls          int
 	targetErrAt          int
 	targetErr            error
@@ -96,6 +97,7 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		switch {
 		case strings.Contains(request.Expression, "const search = unwrapRef(window.__INITIAL_STATE__?.search)"):
 			c.aiProbes++
+			c.aiProbeExpressions = append(c.aiProbeExpressions, request.Expression)
 			if c.aiProbeErr != nil {
 				return nil, c.aiProbeErr
 			}
@@ -235,7 +237,8 @@ func TestSearchPreflightPreservesTerminalAIProbeError(t *testing.T) {
 		// Arm only the AI probe after the Rod window/filter setup has succeeded.
 		client.aiProbeErr = failure
 		result, err := NewSearchAction(page).Search(context.Background(), "different")
-		if !errors.Is(err, failure) || result.Feeds != nil || len(client.mouseEvents) != 0 || client.aiProbes != 1 {
+		if !errors.Is(err, failure) || result.Feeds != nil || len(client.mouseEvents) != 0 || client.aiProbes != 1 ||
+			len(client.aiProbeExpressions) != 1 || !strings.HasSuffix(client.aiProbeExpressions[0], ", true)") {
 			t.Fatalf("terminal preflight error continued search: result=%v err=%v probes=%d", result, err, client.aiProbes)
 		}
 	}
@@ -491,5 +494,66 @@ func TestNormalizeAIResponsePrefersConversation(t *testing.T) {
 	// 没有 AI 会话（普通搜索页）：不影响既有 dqa/onebox 路径
 	if reply, pending := normalizeAIResponse(aiStateProbe{}); reply != nil || pending {
 		t.Fatalf("无 AI 会话: reply=%v pending=%v", reply, pending)
+	}
+}
+
+func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
+	client := &searchP0CDPClient{}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	if _, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1); err != nil {
+		t.Fatalf("预采集探针失败: %v", err)
+	}
+	if client.aiProbes != 1 || len(client.aiProbeExpressions) != 1 {
+		t.Fatalf("预采集探针次数错误: probes=%d expressions=%d", client.aiProbes, len(client.aiProbeExpressions))
+	}
+
+	expression := client.aiProbeExpressions[0]
+	if !strings.HasSuffix(expression, ", true)") {
+		t.Fatalf("预采集未启用精简模式: %s", expression)
+	}
+	guardAt := strings.Index(expression, "if (roots.length === 0 && domAI.textLength === 0) return JSON.stringify({});")
+	conversationAt := strings.Index(expression, "const conversation = (() => {")
+	if guardAt < 0 || conversationAt <= guardAt {
+		t.Fatalf("预采集缺少空身份早退或仍先读取 conversation: %s", expression)
+	}
+	for _, field := range []string{"active:", "search_round_id:", "user_message_id:", "dom_ai_message_id:", "dom_ai_text_length:"} {
+		if !strings.Contains(expression[:conversationAt], field) {
+			t.Fatalf("预采集身份快照缺少 %q", field)
+		}
+	}
+	preSearchAt := strings.Index(expression, "if (preSearch) {")
+	if preSearchAt < 0 {
+		t.Fatal("缺少预采集分支")
+	}
+	for _, field := range []string{"conversation_text:", "onebox_info:", "dqa_instant_elements:", "dom_ai_text:"} {
+		if strings.Contains(expression[preSearchAt:conversationAt], field) {
+			t.Fatalf("预采集分支不应读取 %q", field)
+		}
+	}
+}
+
+func TestFullAIProbeRetainsSummaryPayload(t *testing.T) {
+	client := &searchP0CDPClient{}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	if _, err := probeAIResponseState(context.Background(), page, nil, "", -1); err != nil {
+		t.Fatalf("完整读取探针失败: %v", err)
+	}
+	if client.aiProbes != 1 || len(client.aiProbeExpressions) != 1 {
+		t.Fatalf("完整读取探针次数错误: probes=%d expressions=%d", client.aiProbes, len(client.aiProbeExpressions))
+	}
+
+	expression := client.aiProbeExpressions[0]
+	if !strings.HasSuffix(expression, ", false)") {
+		t.Fatalf("完整读取误启用精简模式: %s", expression)
+	}
+	for _, field := range []string{
+		"conversation_active:", "conversation_text:", "conversation_complete:", "conversation_finished:",
+		"onebox_info:", "dqa_instant_elements:", "dom_ai_text:",
+	} {
+		if !strings.Contains(expression, field) {
+			t.Fatalf("完整读取探针缺少 %q", field)
+		}
 	}
 }
