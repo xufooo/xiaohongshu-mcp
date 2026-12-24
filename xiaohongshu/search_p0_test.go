@@ -20,6 +20,9 @@ import (
 )
 
 type searchP0CDPClient struct {
+	inputProbe           string
+	inputEvents          []string
+	probeErr             error
 	eventCh              chan *cdp.Event
 	eventOnce            sync.Once
 	closeOnce            sync.Once
@@ -66,6 +69,12 @@ func (c *searchP0CDPClient) Close() {
 func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, params interface{}) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.inputProbe != "" {
+		switch method {
+		case "Runtime.evaluate", "Runtime.callFunctionOn", "DOM.focus", "Input.dispatchKeyEvent", "Input.insertText":
+			c.inputEvents = append(c.inputEvents, method)
+		}
 	}
 
 	switch method {
@@ -143,6 +152,13 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			raw, _ := json.Marshal(params)
 			_ = json.Unmarshal(raw, &request)
 		}
+		if c.inputProbe != "" && strings.Contains(request.FunctionDeclaration, "innerWidth: window.innerWidth") {
+			return []byte(`{"result":{"type":"object","value":{"innerWidth":800,"innerHeight":600}}}`), nil
+		}
+		if c.inputProbe != "" && strings.Contains(request.FunctionDeclaration, "const centerHit =") {
+			c.inputEvents = append(c.inputEvents, "probe")
+			return []byte(`{"result":{"type":"object","value":{"found":true,"target":{"left":10,"top":20,"right":110,"bottom":60},"visible":{"left":0,"top":0,"right":800,"bottom":600},"centerHit":true` + c.inputProbe + `}}}`), c.probeErr
+		}
 		if c.endSignalErr != nil && strings.Contains(request.FunctionDeclaration, ".end-container, .no-more") {
 			return nil, c.endSignalErr
 		}
@@ -184,6 +200,54 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		return []byte(`{}`), nil
 	}
 	return []byte(`{}`), nil
+}
+
+func TestSearchTypingCDP(t *testing.T) {
+	var baseline string
+	for _, mode := range []string{"ordinary", "focused", "missing", "cancel"} {
+		client := &searchP0CDPClient{}
+		page, el := newSearchP0Element(t, client)
+		cfg := humanize.DefaultConfig()
+		cfg.Keyboard.TypoProbability = 0
+		actor := humanize.New(page, cfg)
+		client.inputProbe = `,"focusedTarget":true`
+		if mode == "missing" {
+			client.inputProbe = ` `
+		}
+		if err := actor.Mouse.Click(el); err != nil {
+			t.Fatal(err)
+		}
+		client.inputEvents = nil
+		if mode == "cancel" {
+			client.probeErr = context.Canceled
+		}
+		var err error
+		if mode == "ordinary" {
+			err = actor.Keyboard.Type(el, "a中")
+		} else {
+			err = actor.Keyboard.TypeAfterClick(el, "a中", "#q")
+		}
+		trace := strings.Join(client.inputEvents, " ")
+		if mode == "cancel" {
+			if !errors.Is(err, context.Canceled) || client.buttonClicks != 1 || strings.Contains(trace, "Input.") {
+				t.Fatalf("cancel: %s err=%v", trace, err)
+			}
+			continue
+		}
+		want := 2
+		if mode == "focused" {
+			want = 1
+		}
+		if mode == "ordinary" {
+			baseline = trace
+		}
+		if err != nil || client.buttonClicks != want || trace != baseline || strings.Count(trace, "probe") != 1 || !strings.HasSuffix(trace, "Input.dispatchKeyEvent Input.insertText") {
+			t.Fatalf("%s: clicks=%d trace=%s baseline=%s err=%v", mode, client.buttonClicks, trace, baseline, err)
+		}
+		if err := actor.Keyboard.Type(el, "b"); err != nil || client.buttonClicks != want {
+			t.Fatalf("%s: repeated input clicks=%d err=%v", mode, client.buttonClicks, err)
+		}
+	}
 }
 
 func newSearchP0Element(t *testing.T, client *searchP0CDPClient) (*rod.Page, *rod.Element) {

@@ -339,13 +339,18 @@ func (m *Mouse) Click(el *rod.Element) error {
 // ClickWithOptions scrolls the element into view, moves to its center with a
 // random offset, and clicks it with the requested button and click count.
 func (m *Mouse) ClickWithOptions(el *rod.Element, button proto.InputMouseButton, clickCount int) error {
+	return m.clickWithOptions(el, button, clickCount, "")
+}
+
+func (m *Mouse) clickWithOptions(el *rod.Element, button proto.InputMouseButton, clickCount int, selector string) error {
 	if clickCount < 1 {
 		clickCount = 1
 	}
 
 	// Scroll the target element into view first; its on-screen position may
 	// change after scrolling (fixed/sticky elements or layout shifts).
-	if err := m.ScrollIntoView(el); err != nil {
+	var skipClick bool
+	if err := m.scrollIntoView(el, selector, &skipClick); err != nil || skipClick {
 		return err
 	}
 	// Re-calculate the target after scrolling, because fixed/sticky elements
@@ -479,6 +484,10 @@ func (m *Mouse) Scroll(deltaX, deltaY float64) error {
 // The element only needs to be visible (with a small margin); it is not forced
 // to the center, so sticky/fixed elements do not cause infinite scrolling.
 func (m *Mouse) ScrollIntoView(el *rod.Element) error {
+	return m.scrollIntoView(el, "", nil)
+}
+
+func (m *Mouse) scrollIntoView(el *rod.Element, selector string, skipClick *bool) error {
 	const maxAttempts = 12
 	const margin = 80
 	const boundaryTolerance = 1.0
@@ -490,6 +499,7 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 		target, visible               rect
 		wheel                         struct{ x, y float64 }
 		centerHit                     bool
+		focusedTarget                 bool
 		cover                         string
 		coverIsDialog                 bool
 		hitRect                       rect
@@ -499,8 +509,9 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 	}
 	boundEl := el.Context(m.ctx)
 	readProbe := func() (probe, error) {
-		obj, err := boundEl.Eval(`() => {
-			` + HitTargetJS + `
+		obj, err := boundEl.Eval(`(selector) => {
+			`+HitTargetJS+`
+			const focusedTarget = !!selector && this.isConnected && this === document.activeElement && this === document.querySelector(selector);
 			const r = this.getBoundingClientRect();
 			const target = {left: r.left, top: r.top, right: r.right, bottom: r.bottom};
 			const centerX = (r.left + r.right) / 2;
@@ -559,12 +570,12 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 				{ x: (left + right) / 2, y: (top + bottom) / 2 },
 				{ x: left + 16, y: top + 16 },
 			]);
-			return {found: true, target, visible: {left, top, right, bottom}, wheel, centerHit, cover, coverIsDialog, hitRect, scrollTop: parent.scrollTop, scrollHeight: parent.scrollHeight, clientHeight: parent.clientHeight, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight};
+			return {found: true, focusedTarget, target, visible: {left, top, right, bottom}, wheel, centerHit, cover, coverIsDialog, hitRect, scrollTop: parent.scrollTop, scrollHeight: parent.scrollHeight, clientHeight: parent.clientHeight, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight};
 				}
 				parent = parent.parentElement;
 			}
-			return {found: false, target, centerHit, cover, coverIsDialog, hitRect, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight};
-		}`)
+			return {found: false, focusedTarget, target, centerHit, cover, coverIsDialog, hitRect, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight};
+		}`, selector)
 		if err != nil {
 			return probe{}, err
 		}
@@ -580,6 +591,7 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 			hitRect:        readRect(value.Get("hitRect")),
 			target:         readRect(value.Get("target")),
 			centerHit:      value.Get("centerHit").Bool(),
+			focusedTarget:  value.Get("focusedTarget").Bool(),
 			cover:          value.Get("cover").Str(),
 			coverIsDialog:  value.Get("coverIsDialog").Bool(),
 			viewportWidth:  value.Get("viewportWidth").Num(),
@@ -595,7 +607,7 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 		}
 		return result, nil
 	}
-	windowScroll := func() error {
+	windowScroll := func(canSkip bool) error {
 		for i := 0; i < maxAttempts; i++ {
 			shape, err := boundEl.Shape()
 			if err != nil {
@@ -627,6 +639,9 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 			}
 			centerX, centerY := (minX+maxX)/2, (minY+maxY)/2
 			if centerX >= 0 && centerX <= vp.width && centerY >= 0 && centerY <= vp.height {
+				if canSkip && i == 0 {
+					*skipClick = true
+				}
 				return nil
 			}
 			if centerX < 0 || centerX > vp.width {
@@ -670,8 +685,10 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 		if err != nil {
 			return err
 		}
+		canSkip := i == 0 && selector != "" && before.focusedTarget && before.centerHit
+		selector = ""
 		if !before.found {
-			return windowScroll()
+			return windowScroll(canSkip)
 		}
 		if before.visible.right-before.visible.left <= 1 || before.visible.bottom-before.visible.top <= 1 {
 			return errors.New("scroll container has no visible area")
@@ -681,6 +698,9 @@ func (m *Mouse) ScrollIntoView(el *rod.Element) error {
 		centerY := (before.target.top + before.target.bottom) / 2
 		centerVisible := centerX >= before.visible.left && centerX <= before.visible.right && centerY >= before.visible.top && centerY <= before.visible.bottom
 		if centerVisible && before.centerHit {
+			if canSkip {
+				*skipClick = true
+			}
 			return nil
 		}
 		if centerX < before.visible.left || centerX > before.visible.right {

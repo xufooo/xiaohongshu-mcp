@@ -414,11 +414,12 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 		return fmt.Errorf("捕获搜索结果基线失败: %w", err)
 	}
 	stage.enter("clear_ms")
-	if err := ensureSearchInputCleared(ctx, page, counter, searchSelector); err != nil {
+	cleared, err := ensureSearchInputCleared(ctx, page, counter, searchSelector)
+	if err != nil {
 		return fmt.Errorf("清空搜索框失败: %w", err)
 	}
 	stage.enter("input_ms")
-	if err := input.Input(keyword); err != nil {
+	if err := typeSearchKeyword(input, keyword, searchSelector, cleared); err != nil {
 		return fmt.Errorf("输入关键词失败: %w", err)
 	}
 	stage.enter("confirm_ms")
@@ -446,6 +447,13 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 		return fmt.Errorf("等待搜索结果失败: %w", err)
 	}
 	return nil
+}
+
+func typeSearchKeyword(input *hrod.Element, keyword, selector string, cleared searchInputState) error {
+	if cleared.Found && cleared.Focused && cleared.Empty {
+		return input.Actor().Keyboard.TypeAfterClick(input.Rod, keyword, selector)
+	}
+	return input.Input(keyword)
 }
 
 type searchInputState struct {
@@ -541,32 +549,32 @@ func clearSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeout
 	return err
 }
 
-func ensureSearchInputCleared(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, selector string) error {
+func ensureSearchInputCleared(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, selector string) (searchInputState, error) {
 	state, err := waitForSearchInputState(ctx, page, counter, selector, "", false, false, false)
 	if err != nil {
-		return err
+		return state, err
 	}
 	if state.Empty {
-		return nil
+		return state, nil
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		clearErr := clearSearchInput(ctx, page, counter, selector)
 		if clearErr != nil && !isEvalTimeout(clearErr) {
-			return clearErr
+			return state, clearErr
 		}
 		state, confirmErr := waitForSearchInputState(ctx, page, counter, selector, "", true, false, true)
 		if confirmErr == nil && state.Empty {
-			return nil
+			return state, nil
 		}
 		if !state.Found || !state.Focused || state.Empty || attempt == 1 {
 			if confirmErr != nil {
-				return confirmErr
+				return state, confirmErr
 			}
-			return fmt.Errorf("搜索框清空未生效: selector=%q", selector)
+			return state, fmt.Errorf("搜索框清空未生效: selector=%q", selector)
 		}
 	}
-	return fmt.Errorf("搜索框清空未生效: selector=%q", selector)
+	return state, fmt.Errorf("搜索框清空未生效: selector=%q", selector)
 }
 
 func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter) (searchResultsBaseline, error) {

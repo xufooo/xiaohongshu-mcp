@@ -8,7 +8,67 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-rod/rod/lib/proto"
+	"github.com/xpzouying/xiaohongshu-mcp/humanize"
+	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
+
+func TestSearchClickReuse(t *testing.T) {
+	page := navigateFixturePage(t)
+	ctx, counter := page.Rod.GetContext(), &evalTimeoutCounter{}
+	cfg := humanize.DefaultConfig()
+	cfg.Keyboard.TypoProbability = 0
+	for _, tc := range []struct {
+		name, initial, beforeClear, beforeType string
+		clicks                               int
+	}{
+		{"empty", "", "", "", 1},
+		{"clear", "old", "", "", 1},
+		{"unfocused", "", "el.blur()", "el.focus()", 2},
+		{"other", "", "", `document.querySelector('#other').focus()`, 2},
+		{"miss", "", "", `el.style.pointerEvents = 'none'`, 2},
+		{"replaced", "", "", `const next = el.cloneNode(); el.replaceWith(next); next.focus()`, 1},
+		{"different selector target", "", "", `el.before(el.cloneNode())`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eval := func(js string) string {
+				obj, err := evalJS(ctx, counter, page, `() => { const el = document.querySelector('#q'); `+js+` }`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return obj.Value.Str()
+			}
+			eval(`document.body.innerHTML = '<input id="q" value="` + tc.initial + `"><input id="other">';
+				window.pairs = ''; document.onmousedown = () => window.pairs += 'd'; document.onmouseup = () => window.pairs += 'u'; return 'ok';`)
+			raw, err := page.Rod.Element("#q")
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := hrod.NewElement(raw, humanize.NewWithContext(page.Rod, cfg, ctx))
+			if err := input.Click(proto.InputMouseButtonLeft, 1); err != nil {
+				t.Fatal(err)
+			}
+			eval(tc.beforeClear + `; return 'ok';`)
+			state, err := ensureSearchInputCleared(ctx, page, counter, "#q")
+			if err != nil || !state.Empty || state.Focused != (tc.beforeClear == "") {
+				t.Fatalf("state=%+v err=%v", state, err)
+			}
+			eval(tc.beforeType + `; return 'ok';`)
+			err = typeSearchKeyword(input, "a中", "#q", state)
+			if tc.name == "replaced" {
+				if err == nil || eval(`return el.value`) != "" {
+					t.Fatalf("detached input: %v", err)
+				}
+			} else if err != nil || eval(`return document.activeElement.value`) != "a中" {
+				t.Fatalf("typing failed: %v", err)
+			}
+			if got := eval(`return window.pairs`); got != strings.Repeat("du", tc.clicks) {
+				t.Fatalf("mouse events: %q", got)
+			}
+		})
+	}
+}
 
 func TestSearchInputProbeSkipsDiagnosticReads(t *testing.T) {
 	page := navigateFixturePage(t)

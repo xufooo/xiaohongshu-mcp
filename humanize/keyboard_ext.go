@@ -45,6 +45,14 @@ func (k *Keyboard) boundPage() *rod.Page {
 // ASCII characters are typed key-by-key; CJK and other non-keyboard characters
 // are inserted via simulated voice/IME composition events.
 func (k *Keyboard) Type(el *rod.Element, text string) error {
+	return k.typeText(el, text, "")
+}
+
+func (k *Keyboard) TypeAfterClick(el *rod.Element, text, selector string) error {
+	return k.typeText(el, text, selector)
+}
+
+func (k *Keyboard) typeText(el *rod.Element, text, selector string) error {
 	boundEl := el.Context(k.ctx)
 	// Ensure the element is rendered before typing, so the cursor lands on a
 	// visible input area even when the page is long.
@@ -64,7 +72,7 @@ func (k *Keyboard) Type(el *rod.Element, text string) error {
 	// char by char). This also keeps the mouse position continuous between
 	// actions without querying DOM state that a page could detect.
 	if k.mouse != nil && k.lastEl != el {
-		if err := k.mouse.Click(el); err != nil {
+		if err := k.mouse.clickWithOptions(el, proto.InputMouseButtonLeft, 1, selector); err != nil {
 			return err
 		}
 	}
