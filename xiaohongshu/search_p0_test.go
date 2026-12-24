@@ -152,6 +152,12 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			raw, _ := json.Marshal(params)
 			_ = json.Unmarshal(raw, &request)
 		}
+		if c.inputProbe != "" && len(c.inputEvents) > 32 {
+			return nil, fmt.Errorf("search typing CDP call budget exceeded: %s", request.FunctionDeclaration)
+		}
+		if c.inputProbe != "" && strings.Contains(request.FunctionDeclaration, "/* visible */") {
+			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
+		}
 		if c.inputProbe != "" && strings.Contains(request.FunctionDeclaration, "innerWidth: window.innerWidth") {
 			return []byte(`{"result":{"type":"object","value":{"innerWidth":800,"innerHeight":600}}}`), nil
 		}
