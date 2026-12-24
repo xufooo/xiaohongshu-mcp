@@ -161,3 +161,157 @@ func TestExtractSearchFeedsFromDOMSkipsNonNotesBeforeCardReads(t *testing.T) {
 		t.Fatalf("卡片重型读取次数不正确: %v", reads)
 	}
 }
+
+func TestExtractSearchFeedCardTextIsReadOnDemand(t *testing.T) {
+	page := navigateFixturePage(t)
+	for _, tc := range []struct {
+		name      string
+		html      string
+		want      [3]string
+		wantReads int
+	}{
+		{
+			name: "all counts direct",
+			html: `<section class="note-item" data-model-type="note" data-note-id="direct" data-full-text="赞 91 评论 92 收藏 93"><a href="https://www.xiaohongshu.com/explore/direct"><span class="title">direct</span></a><div class="like-wrapper"><span class="count">1</span></div><div class="comment-wrapper"><span class="count">2</span></div><div class="collect-wrapper"><span class="count">3</span></div></section>`,
+			want: [3]string{"1", "2", "3"},
+		},
+		{
+			name: "one count missing",
+			html: `<section class="note-item" data-model-type="note" data-note-id="partial" data-full-text="赞 91 评论 22 收藏 93"><a href="https://www.xiaohongshu.com/explore/partial"><span class="title">partial</span></a><div class="like-wrapper"><span class="count">1</span></div><div class="collect-wrapper"><span class="count">3</span></div></section>`,
+			want: [3]string{"1", "22", "3"},
+			wantReads: 1,
+		},
+		{
+			name: "all counts missing",
+			html: `<section class="note-item" data-model-type="note" data-note-id="fallback" data-full-text="赞 11 评论 22 收藏 33"><a href="https://www.xiaohongshu.com/explore/fallback"><span class="title">fallback</span></a></section>`,
+			want: [3]string{"11", "22", "33"},
+			wantReads: 1,
+		},
+		{
+			name: "empty card text",
+			html: `<section class="note-item" data-model-type="note" data-note-id="empty" data-full-text=""></section>`,
+			wantReads: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := page.Rod.SetDocumentContent(tc.html); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := page.Rod.Eval(`() => {
+				const cards = Array.from(document.querySelectorAll("section.note-item"));
+				window.cardTextReads = cards.map(() => 0);
+				cards.forEach((card, index) => {
+					const original = card.innerText;
+					const fullText = card.getAttribute("data-full-text");
+					Object.defineProperty(card, "innerText", {
+						configurable: true,
+						get: () => {
+							window.cardTextReads[index]++;
+							return fullText === null ? original : fullText;
+						},
+					});
+				});
+			}`); err != nil {
+				t.Fatal(err)
+			}
+
+			sources, err := extractSearchFeedSources(page.Rod.GetContext(), page, nil, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sources.DOM) != 1 {
+				t.Fatalf("DOM 笔记数量=%d，期望=1", len(sources.DOM))
+			}
+			got := sources.DOM[0].NoteCard.InteractInfo
+			if got.LikedCount != tc.want[0] || got.CommentCount != tc.want[1] || got.CollectedCount != tc.want[2] {
+				t.Fatalf("计数=(%q,%q,%q)，期望=(%q,%q,%q)", got.LikedCount, got.CommentCount, got.CollectedCount, tc.want[0], tc.want[1], tc.want[2])
+			}
+			result, err := page.Rod.Eval(`() => JSON.stringify(window.cardTextReads)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reads []int
+			if err := json.Unmarshal([]byte(result.Value.Str()), &reads); err != nil {
+				t.Fatal(err)
+			}
+			if len(reads) != 1 || reads[0] != tc.wantReads {
+				t.Fatalf("整卡文本读取次数=%v，期望=%d", reads, tc.wantReads)
+			}
+		})
+	}
+}
+
+func TestExtractSearchFeedSourcesKeepsCompleteStateAndMixedCards(t *testing.T) {
+	page := navigateFixturePage(t)
+	var html strings.Builder
+	for i := 0; i < 12; i++ {
+		if i == 1 {
+			html.WriteString(`<section class="note-item" data-model-type="hot_query" data-note-id="hot" data-full-text="赞 99 评论 99 收藏 99"></section>`)
+		}
+		fmt.Fprintf(&html, `<section class="note-item" data-model-type="note" data-note-id="dom-%d"><a href="https://www.xiaohongshu.com/explore/dom-%d"><span class="title">dom-title-%d</span></a><div class="like-wrapper"><span class="count">1</span></div><div class="comment-wrapper"><span class="count">2</span></div><div class="collect-wrapper"><span class="count">3</span></div></section>`, i, i, i)
+	}
+	if err := page.Rod.SetDocumentContent(html.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := page.Rod.Eval(`() => {
+		const cards = Array.from(document.querySelectorAll("section.note-item"));
+		window.cardTextReads = cards.map(() => 0);
+		cards.forEach((card, index) => {
+			const original = card.innerText;
+			const fullText = card.getAttribute("data-full-text");
+			Object.defineProperty(card, "innerText", {
+				configurable: true,
+				get: () => {
+					window.cardTextReads[index]++;
+					return fullText === null ? original : fullText;
+				},
+			});
+		});
+		window.__INITIAL_STATE__ = {search: {feeds: {value: [
+			{id: "dom-0", modelType: "note", xsecToken: "state-token", noteCard: {displayTitle: "state-title"}},
+			{id: "state-only", modelType: "note", noteCard: {displayTitle: "state-only-title"}},
+		]}}};
+	}`); err != nil {
+		t.Fatal(err)
+	}
+
+	sources, err := extractSearchFeedSources(page.Rod.GetContext(), page, nil, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources.DOM) != 12 || len(sources.State) != 2 {
+		t.Fatalf("来源数量 DOM=%d state=%d，期望=12、2", len(sources.DOM), len(sources.State))
+	}
+	for i, feed := range sources.DOM {
+		wantIndex := i
+		if i > 0 {
+			wantIndex++
+		}
+		if feed.ID != fmt.Sprintf("dom-%d", i) || feed.Index != wantIndex {
+			t.Fatalf("DOM[%d]=(%q,%d)，期望=(dom-%d,%d)", i, feed.ID, feed.Index, i, wantIndex)
+		}
+	}
+	merged := mergeFeedsByID(sources.DOM, sources.State)
+	if len(merged) != 13 {
+		t.Fatalf("合并结果数量=%d，期望=13", len(merged))
+	}
+	if merged[0].XsecToken != "state-token" || merged[0].NoteCard.DisplayTitle != "dom-title-0" || merged[12].ID != "state-only" {
+		t.Fatalf("合并结果未保留完整 DOM/state 或同 ID 补字段: len=%d first=%+v last=%+v", len(merged), merged[0], merged[12])
+	}
+	result, err := page.Rod.Eval(`() => JSON.stringify(window.cardTextReads)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads []int
+	if err := json.Unmarshal([]byte(result.Value.Str()), &reads); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) != 13 {
+		t.Fatalf("卡片读取计数长度=%d，期望=13", len(reads))
+	}
+	for i, count := range reads {
+		if count != 0 {
+			t.Fatalf("卡片[%d]整卡文本读取次数=%d，期望=0", i, count)
+		}
+	}
+}

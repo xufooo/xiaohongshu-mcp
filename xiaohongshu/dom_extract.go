@@ -306,7 +306,11 @@ func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *eva
 			const links = Array.from(card.querySelectorAll("a[href]"));
 			const noteLink = links.find((a) => /\/(?:explore|discovery\/item)\//.test(a.href)) || links[0];
 			const href = noteLink?.href || "";
-			const text = clean(card.innerText || card.textContent);
+			let text;
+			const getText = () => {
+				if (text === undefined) text = clean(card.innerText || card.textContent);
+				return text;
+			};
 			const img = card.querySelector("img");
 			const authorLink = links.find((a) => /\/user\/profile\//.test(a.href));
 			const coverURL = pickImageURL(img);
@@ -322,9 +326,9 @@ func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *eva
 				".author img", ".user img", ".avatar img", "img.avatar", "[class*='avatar'] img",
 			], "src");
 			const likedCount = pickText(card, [".like-wrapper .count", ".like-wrapper", "[class*='like'] [class*='count']"])
-				|| countAfter(text, ["赞", "点赞"]);
-			const commentCount = pickText(card, ["[class*='comment'] [class*='count']"]) || countAfter(text, ["评论"]);
-			const collectedCount = pickText(card, ["[class*='collect'] [class*='count']"]) || countAfter(text, ["收藏"]);
+				|| countAfter(getText(), ["赞", "点赞"]);
+			const commentCount = pickText(card, ["[class*='comment'] [class*='count']"]) || countAfter(getText(), ["评论"]);
+			const collectedCount = pickText(card, ["[class*='collect'] [class*='count']"]) || countAfter(getText(), ["收藏"]);
 
 			return {
 				id: card.dataset?.noteId || card.getAttribute("data-note-id") || card.dataset?.id || noteIDFromHref(href),
