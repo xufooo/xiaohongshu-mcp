@@ -1025,7 +1025,20 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 	searchCtx, cancel := context.WithTimeout(ctx, sessionSearchTimeout)
 	defer cancel()
 
+	var timing *SearchTiming
+	var started time.Time
+	if markTimeoutStages {
+		var owner bool
+		searchCtx, timing, owner = WithFirstSearchTiming(searchCtx)
+		if owner {
+			defer func() { timing.Finish(false, err) }()
+		}
+		timing.deadline, _ = searchCtx.Deadline()
+		started = timing.now()
+		defer timing.finishOperation(started)
+	}
 	opCtx, err := s.beginLockedOperation(searchCtx, true)
+	timing.elapsed("operation_lock_ms", started)
 	if err != nil {
 		if markTimeoutStages {
 			err = searchDeadlineStage("search.begin", err)
@@ -1034,6 +1047,10 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 	}
 	finalized := false
 	defer func() {
+		if timing != nil {
+			timing.elapsed("body_return_ms", started)
+			defer timing.elapsed("cleanup_ms", timing.now())
+		}
 		if err != nil && searchCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 			err = fmt.Errorf("搜索操作超过内部时限 %s: %w", sessionSearchTimeout, err)
 		}

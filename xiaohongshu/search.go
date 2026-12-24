@@ -25,6 +25,93 @@ const (
 	aiResponseTextLimit    = 3_000
 )
 
+type searchTimingKey struct{}
+
+type SearchTiming struct {
+	now      func() time.Time
+	started  time.Time
+	deadline time.Time
+	fields   logrus.Fields
+}
+
+func searchTiming(ctx context.Context) *SearchTiming {
+	timing, _ := ctx.Value(searchTimingKey{}).(*SearchTiming)
+	return timing
+}
+
+func WithFirstSearchTiming(ctx context.Context) (context.Context, *SearchTiming, bool) {
+	if timing := searchTiming(ctx); timing != nil {
+		return ctx, timing, false
+	}
+	timing := &SearchTiming{now: time.Now, started: time.Now(), fields: logrus.Fields{}}
+	return context.WithValue(ctx, searchTimingKey{}, timing), timing, true
+}
+
+func (t *SearchTiming) start() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return t.now()
+}
+
+func (t *SearchTiming) elapsed(key string, start time.Time) {
+	if t != nil {
+		t.fields[key] = t.now().Sub(start).Milliseconds()
+	}
+}
+
+func (t *SearchTiming) BeforeBatch(start time.Time) {
+	t.elapsed("before_batch_ms", start)
+}
+
+func (t *SearchTiming) Batch(start time.Time) {
+	t.elapsed("batch_ms", start)
+}
+
+func (t *SearchTiming) ErrorHandling(start time.Time) {
+	t.elapsed("error_handling_ms", start)
+}
+
+func (t *SearchTiming) finishOperation(start time.Time) {
+	now := t.now()
+	t.fields["operation_ms"] = now.Sub(start).Milliseconds()
+	t.fields["deadline_overrun_ms"] = max(int64(0), now.Sub(t.deadline).Milliseconds())
+}
+
+func (t *SearchTiming) Finish(handler bool, err error) {
+	if handler {
+		t.elapsed("handler_ms", t.started)
+	}
+	switch {
+	case err == nil:
+		t.fields["outcome"] = "ok"
+	case errors.Is(err, context.DeadlineExceeded):
+		t.fields["outcome"] = "deadline"
+	case errors.Is(err, context.Canceled):
+		t.fields["outcome"] = "canceled"
+	default:
+		t.fields["outcome"] = "error"
+	}
+	logrus.WithFields(t.fields).Info("search.first_batch")
+}
+
+type searchStage struct {
+	timing *SearchTiming
+	key    string
+	start  time.Time
+}
+
+func (s *searchStage) enter(key string) {
+	if s.timing == nil {
+		return
+	}
+	now := s.timing.now()
+	if s.key != "" {
+		s.timing.fields[s.key] = now.Sub(s.start).Milliseconds()
+	}
+	s.key, s.start = key, now
+}
+
 // FilterOption 筛选选项结构体
 type FilterOption struct {
 	SortBy      string `json:"sort_by,omitempty" jsonschema:"排序依据: 综合|最新|最多点赞|最多评论|最多收藏；当前无法确认筛选应用，显式传值将报错，省略保留页面当前条件"`
@@ -184,7 +271,10 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	preSearchCounter := &evalTimeoutCounter{}
 	var previousAIState *aiStateProbe
 	pageBeforeSearch := s.page.Context(ctx)
+	timing := searchTiming(ctx)
+	phase := timing.start()
 	currentSearch, err := isCurrentSearchPage(pageBeforeSearch, keyword)
+	timing.elapsed("preflight_route_ms", phase)
 	if err != nil {
 		if markTimeoutStages {
 			err = searchDeadlineStage("search.preflight_route", err)
@@ -193,7 +283,9 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	}
 	if !currentSearch {
 		previousAIState = &aiStateProbe{}
+		phase = timing.start()
 		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, preSearchCounter, "", -1)
+		timing.elapsed("ai_snapshot_ms", phase)
 		if terminalFeedCollectionError(err) {
 			return SearchPageResult{}, err
 		}
@@ -234,7 +326,10 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 	page := s.page.Context(ctx)
 
 	// 检查当前页面是否已在该关键词搜索结果上，是则跳过搜索
+	timing := searchTiming(ctx)
+	phase := timing.start()
 	info, err := pageTargetInfo(ctx, page)
+	timing.elapsed("route_ms", phase)
 	if err != nil {
 		if markTimeoutStages {
 			err = searchDeadlineStage("search.route", err)
@@ -248,7 +343,9 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 		humanize.Delay(ctx, humanize.AfterNavigate)
 	}
 
+	phase = timing.start()
 	feeds, err := s.collectResults(ctx, page, counter, nil, started)
+	timing.elapsed("collect_ms", phase)
 	if err != nil {
 		if markTimeoutStages {
 			err = searchDeadlineStage("search.collect", err)
@@ -275,17 +372,25 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 		}
 		return err
 	}
-	searchSelector, err := prepareSearchPage(func() string { return pageURL }, page.Navigate)
+	timing := searchTiming(ctx)
+	stage := searchStage{timing: timing}
+	defer stage.enter("")
+	searchSelector, err := prepareSearchPage(func() string { return pageURL }, func(url string) error {
+		defer timing.elapsed("navigate_ms", timing.start())
+		return page.Navigate(url)
+	})
 	if err != nil {
 		return err
 	}
 
 	// 等搜索框出现，不使用WaitLoad因为小红书是SPA。
+	stage.enter("input_wait_ms")
 	input, err := waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector)
 	if err != nil {
 		return fmt.Errorf("未找到搜索框: %w", err)
 	}
 
+	stage.enter("click_ms")
 	if err := input.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		if strings.Contains(err.Error(), "no content quads") {
 			// SPA 重挂载可能导致句柄失效，等待后重取句柄重试一次。
@@ -303,32 +408,40 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 			return fmt.Errorf("点击搜索框失败: %w", err)
 		}
 	}
+	stage.enter("")
 	baseline, err := captureSearchResultsBaseline(ctx, page, counter)
 	if err != nil {
 		return fmt.Errorf("捕获搜索结果基线失败: %w", err)
 	}
+	stage.enter("clear_ms")
 	if err := ensureSearchInputCleared(ctx, page, counter, searchSelector); err != nil {
 		return fmt.Errorf("清空搜索框失败: %w", err)
 	}
+	stage.enter("input_ms")
 	if err := input.Input(keyword); err != nil {
 		return fmt.Errorf("输入关键词失败: %w", err)
 	}
+	stage.enter("confirm_ms")
 	if _, err := waitForSearchInputState(ctx, page, counter, searchSelector, keyword, false, true, false); err != nil {
 		return fmt.Errorf("确认搜索关键词失败: %w", err)
 	}
+	stage.enter("reacquire_ms")
 	input, err = waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector)
 	if err != nil {
 		return fmt.Errorf("重新获取搜索框失败: %w", err)
 	}
+	stage.enter("focus_ms")
 	if err := input.Rod.Focus(); err != nil {
 		return fmt.Errorf("聚焦搜索框失败: %w", err)
 	}
 
+	stage.enter("submit_ms")
 	if err := page.Actor().Keyboard.Press(rodinput.Enter); err != nil {
 		return fmt.Errorf("提交搜索失败: %w", err)
 	}
 
 	// 只走真实 UI 搜索路径：未就绪就显式报错，不再直接跳搜索 URL（那会绕过防封禁设计）。
+	stage.enter("")
 	if err := waitForSearchResults(ctx, page, counter, keyword, baseline); err != nil {
 		return fmt.Errorf("等待搜索结果失败: %w", err)
 	}
@@ -457,6 +570,9 @@ func ensureSearchInputCleared(ctx context.Context, page *hrod.Page, counter *eva
 }
 
 func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter) (searchResultsBaseline, error) {
+	timing := searchTiming(ctx)
+	start := timing.start()
+	defer timing.elapsed("baseline_ms", start)
 	var baseline searchResultsBaseline
 	var lastErr error
 	err := waitForCondition(waitRound{
@@ -489,6 +605,12 @@ func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter 
 // waitForSearchResults 等搜索结果真正落到「关键词对应的那批数据」。
 // 用统一机制（等事件 + 无进展才报错），不再固定 300ms 轮询 + 预测超时。
 func waitForSearchResults(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword string, baseline searchResultsBaseline) error {
+	timing := searchTiming(ctx)
+	start := timing.start()
+	defer timing.elapsed("results_wait_ms", start)
+	if timing != nil {
+		timing.fields["results_wait_enter_remaining_ms"] = max(int64(0), timing.deadline.Sub(start).Milliseconds())
+	}
 	var last searchResultsKeywordProbe
 	var lastErr error
 

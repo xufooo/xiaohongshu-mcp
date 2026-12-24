@@ -316,8 +316,16 @@ func TestSearchCollectWrappedDeadlineAndLogRedaction(t *testing.T) {
 	if err != nil || len(feeds) != 1 || success.collections != 1 || !strings.Contains(output.String(), "retried=false final=ok") {
 		t.Fatalf("unexpected successful search: calls=%d err=%v logs=%s", success.collections, err, output.String())
 	}
+	if strings.Count(logs, "search.first_batch") != 1 || strings.Contains(output.String(), "search.first_batch") || strings.Contains(logs, "results_wait_ms") {
+		t.Fatalf("wrong timing scope: %s / %s", logs, output.String())
+	}
+	for _, field := range []string{"operation_lock_ms=", "preflight_route_ms=", "route_ms=", "collect_ms=", "body_return_ms=", "cleanup_ms=", "deadline_overrun_ms=", "outcome=deadline"} {
+		if !strings.Contains(logs, field) {
+			t.Fatalf("missing %s in %s", field, logs)
+		}
+	}
 	logs += output.String()
-	for _, secret := range []string{keyword, "private-error", "private.invalid", "private-body", "context deadline exceeded", "xiaohongshu.com", "private-id", "private-title", "private-user"} {
+	for _, secret := range []string{keyword, session.id, "private-error", "private.invalid", "private-body", "context deadline exceeded", "xiaohongshu.com", "private-id", "private-title", "private-user"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("log leaked %q", secret)
 		}
@@ -665,5 +673,73 @@ func TestFullAIProbeRetainsSummaryPayload(t *testing.T) {
 		if !strings.Contains(expression, field) {
 			t.Fatalf("完整读取探针缺少 %q", field)
 		}
+	}
+}
+
+func TestFirstSearchWaitTiming(t *testing.T) {
+	client := &searchP0CDPClient{}
+	session := newFocusedSearchBatchSession(t, client)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	ctx, timing, _ := WithFirstSearchTiming(ctx)
+	page := session.page.Context(ctx)
+	counter := &evalTimeoutCounter{}
+	before := WaitStatsSnapshot()["search_results"].Count
+	collections := client.collections
+	baseline, err := captureSearchResultsBaseline(ctx, page, counter)
+	if !errors.Is(err, context.DeadlineExceeded) || timing.fields["baseline_ms"] == nil || timing.fields["results_wait_ms"] != nil {
+		t.Fatalf("baseline: %v %v", timing.fields, err)
+	}
+	timing.deadline, _ = ctx.Deadline()
+	err = waitForSearchResults(ctx, page, counter, "new", baseline)
+	if !errors.Is(err, context.DeadlineExceeded) || timing.fields["results_wait_enter_remaining_ms"] != int64(0) || timing.fields["results_wait_ms"] == nil {
+		t.Fatalf("results: %v %v", timing.fields, err)
+	}
+	if WaitStatsSnapshot()["search_results"].Count != before+2 || client.collections != collections {
+		t.Fatal("expected two waits and no collection")
+	}
+}
+
+func TestFirstSearchTimingBoundaries(t *testing.T) {
+	_, timing, _ := WithFirstSearchTiming(context.Background())
+	start := time.Now()
+	now := start
+	timing.now = func() time.Time { return now }
+	timing.deadline = start.Add(10 * time.Millisecond)
+	stage := searchStage{timing: timing}
+	stage.enter("click_ms")
+	stage.enter("input_ms")
+	now = start.Add(13 * time.Millisecond)
+	stage.enter("")
+	timing.elapsed("body_return_ms", start)
+	cleanup := now
+	now = now.Add(5 * time.Millisecond)
+	timing.elapsed("cleanup_ms", cleanup)
+	timing.finishOperation(start)
+	for key, want := range map[string]int64{"click_ms": 0, "input_ms": 13, "body_return_ms": 13, "cleanup_ms": 5, "deadline_overrun_ms": 8, "operation_ms": 18} {
+		if timing.fields[key] != want {
+			t.Fatalf("%s: %v", key, timing.fields)
+		}
+	}
+}
+
+func TestFirstSearchResultIdentity(t *testing.T) {
+	baseline := searchResultsBaseline{StateSignature: "old", DOMSignature: "old"}
+	probe := searchResultsKeywordProbe{HasVisibleCards: true, DOMSignature: "new"}
+	if searchResultsReady(probe, baseline) {
+		t.Fatal("visible cards alone accepted")
+	}
+	probe.HasStateKeyword, probe.HasStateFeeds, probe.StateSignature = true, true, "new"
+	if searchResultsReady(probe, baseline) {
+		t.Fatal("wrong keyword accepted")
+	}
+	probe.KeywordMatched, probe.URLKeywordMatched, probe.InputMatched = true, true, true
+	probe.DOMSignature, probe.StateSignature = "old", "old"
+	if searchResultsReady(probe, baseline) {
+		t.Fatal("unchanged results accepted")
+	}
+	probe.StateSignature = "new"
+	if !searchResultsReady(probe, baseline) {
+		t.Fatal("matching changed results rejected")
 	}
 }

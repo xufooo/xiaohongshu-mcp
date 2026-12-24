@@ -1960,7 +1960,16 @@ func (s *XiaohongshuService) SessionListFeeds(ctx context.Context, id, cursorID 
 	}, nil
 }
 
-func (s *XiaohongshuService) SessionSearch(ctx context.Context, id, keyword, cursorID string, maxItems int, filters ...xiaohongshu.FilterOption) (*FeedsListResponse, error) {
+func (s *XiaohongshuService) SessionSearch(ctx context.Context, id, keyword, cursorID string, maxItems int, filters ...xiaohongshu.FilterOption) (response *FeedsListResponse, err error) {
+	started := time.Now()
+	var timing *xiaohongshu.SearchTiming
+	if cursorID == "" {
+		var owner bool
+		ctx, timing, owner = xiaohongshu.WithFirstSearchTiming(ctx)
+		if owner {
+			defer func() { timing.Finish(false, err) }()
+		}
+	}
 	session, err := s.browseSessions.Get(id)
 	if err != nil {
 		return nil, err
@@ -1976,9 +1985,14 @@ func (s *XiaohongshuService) SessionSearch(ctx context.Context, id, keyword, cur
 		return nil, err
 	}
 
+	timing.BeforeBatch(started)
+	batch := time.Now()
 	searchResult, nextCursor, hasMore, err := session.SearchBatchWithAI(ctx, keyword, filters, cursor, maxItems)
+	timing.Batch(batch)
 	if err != nil {
+		handling := time.Now()
 		s.handleSessionOperationError(ctx, id, session, err)
+		timing.ErrorHandling(handling)
 		return nil, err
 	}
 	feeds := searchResult.Feeds

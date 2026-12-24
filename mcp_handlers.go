@@ -616,6 +616,12 @@ func (s *AppServer) handleSessionState(ctx context.Context, args BrowseSessionID
 }
 
 func (s *AppServer) handleSessionSearch(ctx context.Context, args SessionSearchArgs) *MCPToolResult {
+	var err error
+	if args.Cursor == "" && args.SessionID != "" && args.Keyword != "" {
+		var timing *xiaohongshu.SearchTiming
+		ctx, timing, _ = xiaohongshu.WithFirstSearchTiming(ctx)
+		defer func() { timing.Finish(true, err) }()
+	}
 	if args.SessionID == "" {
 		return sessionMCPErrorResult("搜索失败: 缺少session_id参数", sessionNextStepCreateSession())
 	}
