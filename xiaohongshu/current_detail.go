@@ -253,10 +253,10 @@ const xhsProbeFeedMatchJS = `
 					return true;
 				} catch (_) { return rejectDetail("exception"); }
 			};
-			const detailRootMatched = (fid) => {
+			const detailRootMatched = (fid, rootCount) => {
 				if (!fid) return rejectDetail("active_id");
 				try {
-					if (uniqueDetailRootCount() !== 1) return rejectDetail("root");
+					if ((rootCount ?? uniqueDetailRootCount()) !== 1) return rejectDetail("root");
 					if (!uniqueDetailRoot()) return rejectDetail("root");
 					if (!detailURLMatchesFeedID(location.href)) return rejectDetail("url");
 					if (activeNoteId() !== fid) return rejectDetail("active_id");
@@ -367,7 +367,7 @@ func probeCurrentFeedDetail(ctx context.Context, page *hrod.Page, feedID string)
 	probeJS := `(feedID, detailSelector) => {` + xhsVisibleJS + xhsProbeFeedMatchJS + `
 			const stateMap = stateNoteDetailMap();
 			const rootCount = uniqueDetailRootCount();
-			const matched = detailRootMatched(feedID);
+			const matched = detailRootMatched(feedID, rootCount);
 			const hasState = Boolean(feedID && stateMap && Object.prototype.hasOwnProperty.call(stateMap, feedID) && activeNoteId() === feedID && targetStateNoteId(stateMap, feedID) === feedID);
 			return JSON.stringify({
 				url_matched: detailURLMatchesFeedID(location.href),

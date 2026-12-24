@@ -10,6 +10,35 @@ import (
 	"time"
 )
 
+func TestSearchInputProbeSkipsDiagnosticReads(t *testing.T) {
+	page := navigateFixturePage(t)
+	ctx, counter := page.Rod.GetContext(), &evalTimeoutCounter{}
+	if _, err := evalJS(ctx, counter, page, `() => {
+		document.body.innerHTML = '<div id="app"><input id="other"><input id="search-input-in-feeds"></div>';
+		window.reads = [0, 0];
+		Object.defineProperty(document.body, 'innerText', {get() { reads[0]++; return ''; }});
+		Object.defineProperty(document.querySelector('#other'), 'tagName', {get() { reads[1]++; return 'INPUT'; }});
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{SelectorSearchInputInFeeds, ""} {
+		hit := want != ""
+		if !hit {
+			if _, err := evalJS(ctx, counter, page, `() => { document.querySelector('#search-input-in-feeds').style.pointerEvents = 'none'; }`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		probe, err := probeSearchInput(ctx, page, counter, SelectorSearchInput, SelectorSearchInput)
+		if err != nil || !probe.HasApp || probe.HasSearchInput != hit || probe.SearchInputVisible != hit || probe.SelectedSelector != want {
+			t.Fatalf("hit=%v probe=%+v err=%v", hit, probe, err)
+		}
+	}
+	got, err := evalJS(ctx, counter, page, `() => JSON.stringify(window.reads)`)
+	if err != nil || got == nil || got.Value.Str() != "[0,0]" {
+		t.Fatalf("body and label reads: %v err=%v", got, err)
+	}
+}
+
 func TestOmittedFiltersDoNotInventDefaultSelections(t *testing.T) {
 	filtered := []FilterOption{{SortBy: "最新", NoteType: "视频", Location: "同城"}}
 	baseline := effectiveSearchFilter(nil)

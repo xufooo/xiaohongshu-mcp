@@ -1175,6 +1175,114 @@ func TestExtractCommentsPageExecutesPaginationJS(t *testing.T) {
 	}
 }
 
+func TestCurrentDetailProbeDeduplicatesDOMAndRechecksState(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "feed-1")
+	_, err := page.Rod.Eval(`() => {
+		const counts = window.probeCounts = [0,0,0,0,0,0,0,0];
+		for (const proto of [Document.prototype, Element.prototype]) {
+			const query = proto.querySelectorAll;
+			proto.querySelectorAll = function(selector) {
+				if (selector === ".note-detail-mask" && this === document) counts[0]++;
+				if (selector === ".note-container") counts[this === document ? 1 : 2]++;
+				return query.call(this, selector);
+			};
+		}
+		const state = window.__INITIAL_STATE__.note;
+		const detail = state.noteDetailMap["feed-1"];
+		const track = (obj, key, index) => {
+			const value = obj[key];
+			Object.defineProperty(obj, key, {get() { counts[index]++; return value; }});
+		};
+		track(detail.note, "noteId", 3);
+		track(detail, "note", 4);
+		track(state, "noteDetailMap", 5);
+		track(state, "currentNoteId", 6);
+		window.URL = new Proxy(URL, {construct(target, args) {
+			if (args[0] === location.href) counts[7]++;
+			return Reflect.construct(target, args);
+		}});
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := currentFeedDetailProbe{URLMatched: true, VisibleDetailCount: 1, VisibleMatchedDetailCount: 1, StateMatched: true, Reject: "none", MediaMismatch: "unknown"}
+	check := func() {
+		t.Helper()
+		if got, err := probeCurrentFeedDetail(context.Background(), page, "feed-1"); err != nil || got != want {
+			t.Fatalf("probe = %+v, want %+v, err = %v", got, want, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		check()
+		counts, err := page.Rod.Eval(`() => { const result = probeCounts.join(); probeCounts.fill(0); return result; }`)
+		if err != nil || counts == nil || counts.Value.Str() != "3,3,2,2,3,3,2,2" {
+			t.Fatalf("round %d: counts = %v, err = %v", i, counts, err)
+		}
+	}
+	if _, err := page.Rod.Eval(`() => {
+		const state = window.__INITIAL_STATE__.note = {...window.__INITIAL_STATE__.note};
+		const map = state.noteDetailMap;
+		const original = map["feed-1"].note;
+		map["feed-1"] = {note: original};
+		Object.defineProperty(state, "currentNoteId", {configurable: true, get() {
+			map["feed-1"].note = {...original, title: "Changed title"};
+			Object.defineProperty(state, "currentNoteId", {value: "feed-1", writable: true});
+			return "feed-1";
+		}});
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	want.VisibleMatchedDetailCount, want.Reject = 0, "title"
+	check()
+	if _, err := page.Rod.Eval(`() => {
+		const state = window.__INITIAL_STATE__.note;
+		const note = state.noteDetailMap["feed-1"].note;
+		const title = "Test Note Title";
+		window.originalDetailURL = location.href;
+		Object.defineProperty(note, "title", {get() {
+			if (window.originalDetailURL) history.replaceState(null, "", "/explore/other-feed");
+			else state.currentNoteId = "other";
+			return title;
+		}});
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	want.VisibleMatchedDetailCount, want.Reject, want.URLMatched = 1, "none", false
+	check()
+	if _, err := page.Rod.Eval(`() => {
+		history.replaceState(null, "", window.originalDetailURL);
+		delete window.originalDetailURL;
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	want.URLMatched, want.StateMatched = true, false
+	check()
+	want.VisibleMatchedDetailCount, want.Reject = 0, "active_id"
+	check()
+	if _, err := page.Rod.Eval(`() => {
+		const state = window.__INITIAL_STATE__.note;
+		Object.defineProperty(state.noteDetailMap["feed-1"].note, "title", {value: "Test Note Title"});
+		const extra = document.createElement("div");
+		extra.id = "extra-root";
+		extra.className = "note-detail-mask";
+		extra.style.cssText = "display:block;width:20px;height:20px";
+		Object.defineProperty(state, "currentNoteId", {get() {
+			if (!extra.isConnected) document.body.append(extra);
+			return "feed-1";
+		}});
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	want.StateMatched, want.Reject = true, "root"
+	check()
+	want.VisibleDetailCount = 2
+	check()
+	if _, err := page.Rod.Eval(`() => { document.getElementById("extra-root").className = "note-container"; }`); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
 func TestExtractCommentsPageOfficialURLCoverage(t *testing.T) {
 	page := newOfficialURLCommentPagingPage(t, "feed-1")
 	runCheck := func(fid, check string) string {

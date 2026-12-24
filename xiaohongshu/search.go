@@ -764,15 +764,13 @@ func ensureFilterSearchRoute(ctx context.Context, page *hrod.Page, counter *eval
 }
 
 type searchInputProbe struct {
-	URL                string   `json:"url"`
-	Title              string   `json:"title"`
-	ReadyState         string   `json:"readyState"`
-	HasApp             bool     `json:"hasApp"`
-	HasSearchInput     bool     `json:"hasSearchInput"`
-	SearchInputVisible bool     `json:"searchInputVisible"`
-	SelectedSelector   string   `json:"selectedSelector"`
-	InputSummary       []string `json:"inputSummary"`
-	BodyText           string   `json:"bodyText"`
+	URL                string `json:"url"`
+	Title              string `json:"title"`
+	ReadyState         string `json:"readyState"`
+	HasApp             bool   `json:"hasApp"`
+	HasSearchInput     bool   `json:"hasSearchInput"`
+	SearchInputVisible bool   `json:"searchInputVisible"`
+	SelectedSelector   string `json:"selectedSelector"`
 }
 
 func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, timeout time.Duration, searchSelector string) (*hrod.Element, error) {
@@ -830,17 +828,6 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 
 func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string) (searchInputProbe, error) {
 	obj, err := evalJS(ctx, counter, page, `(searchSelector, primarySelector) => {`+xhsVisibleJS+`
-		const label = (el) => [
-			el.tagName,
-			el.getAttribute("type") || "",
-			el.getAttribute("class") || "",
-			el.getAttribute("id") || "",
-			el.getAttribute("placeholder") || "",
-			el.getAttribute("aria-label") || "",
-			el.getAttribute("role") || "",
-			el.getAttribute("data-placeholder") || "",
-			(el.innerText || "").slice(0, 40),
-		].join(" ");
 		document.querySelectorAll('[data-xhs-mcp-search-input="1"], [data-xhs-mcp-search-input="selected"]').forEach((el) => {
 			el.removeAttribute("data-xhs-mcp-search-input");
 		});
@@ -870,9 +857,6 @@ func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeout
 			(searchInput.id === "search-input" || searchInput.id === "search-input-in-feeds" || searchInput.id === "search-input-ai")
 			? "#" + searchInput.id
 			: "";
-		const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'))
-			.slice(0, 8)
-			.map((el) => label(el).replace(/\s+/g, " ").trim() + " visible=" + visibleOnScreen(el, 1));
 		return JSON.stringify({
 			url: location.href,
 			title: document.title,
@@ -881,8 +865,6 @@ func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeout
 			hasSearchInput: !!searchInput,
 			searchInputVisible: !!searchInput && visibleOnScreen(searchInput, 1),
 			selectedSelector: selectedSelector,
-			inputSummary: inputs,
-			bodyText: (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 180),
 		});
 		}`, searchSelector, primarySelector)
 	if err != nil {

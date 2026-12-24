@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -918,25 +919,20 @@ func TestBrowseSessionOpenNoteRejectsFinalIdentityMismatch(t *testing.T) {
 	session.mu.Unlock()
 	if _, err := page.Rod.Eval(`() => {
 		const note = window.__INITIAL_STATE__.note;
-		let reads = 0;
-		Object.defineProperty(note, "currentNoteId", {
-			configurable: true,
+		const image = note.noteDetailMap["feed-1"].note.imageList[0];
+		Object.defineProperty(image, "snapshotMarker", {
+			enumerable: true,
 			get() {
-				reads++;
-				window.__finalIdentityReadCount = reads;
-				return reads <= 8 ? "feed-1" : "other-feed";
+				note.currentNoteId = "other-feed";
+				return true;
 			}
 		});
 	}`); err != nil {
 		t.Fatalf("安装最终身份变化探针: %v", err)
 	}
 	response, openErr := session.OpenNote(context.Background(), "result-1", "", "")
-	if !errors.Is(openErr, ErrDetailIdentityConflict) || response != nil {
+	if !errors.Is(openErr, ErrDetailIdentityConflict) || !strings.Contains(openErr.Error(), "状态提交前目标详情复核失败") || response != nil {
 		t.Fatalf("最终身份不匹配必须阻止 OpenNote 提交: response=%+v err=%v", response, openErr)
-	}
-	reads, err := page.Rod.Eval(`() => String(window.__finalIdentityReadCount)`)
-	if err != nil || reads == nil || reads.Value.Str() != "9" {
-		t.Fatalf("身份变化应发生在状态提交前最终复核: reads=%v err=%v", reads, err)
 	}
 	info := session.Info()
 	if info.Opened || info.Read || info.CurrentFeedID != "" {
@@ -2774,16 +2770,16 @@ func TestWaitFeedDetailVisibleRetriesAfterProbeTimeoutWithinBudget(t *testing.T)
 	response := runtimeEvaluateStringResponse(t, validJSON)
 	client := &currentPageURLCDPClient{}
 	session := newCurrentPageURLSession(t, client)
-	client.runtimeResponses = [][]byte{nil, response, response}
-	client.runtimeBlockUntilDone = []bool{true}
+	client.runtimeResponses = [][]byte{response, nil, response, response}
+	client.runtimeBlockUntilDone = []bool{false, true}
 	page := session.page.Context(context.Background())
 	started := time.Now()
 
 	if err := waitFeedDetailVisible(context.Background(), page, &evalTimeoutCounter{}, "feed-1"); err != nil {
-		t.Fatalf("首次 probe 超时后应在总预算内连续命中成功: %v", err)
+		t.Fatalf("第二次 probe 超时后应在总预算内连续命中成功: %v", err)
 	}
-	if client.runtimeCall != 3 {
-		t.Fatalf("应为首次超时后两次命中，共调用3次 probe，实际 %d", client.runtimeCall)
+	if client.runtimeCall != 4 {
+		t.Fatalf("匹配、超时、再连续两次命中应调用4次 probe，实际 %d", client.runtimeCall)
 	}
 	if elapsed := time.Since(started); elapsed >= feedDetailVisibleWaitBudget {
 		t.Fatalf("连续命中不应突破15s总预算，耗时 %v", elapsed)
@@ -3509,6 +3505,50 @@ func TestGuidanceNeverRecommendsTheToolJustCalled(t *testing.T) {
 	if repeat.NextStep == nil || repeat.NextStep.Tool != "search_feeds" {
 		t.Fatalf("无结果时没有别的候选，仍应推荐 search_feeds: %+v", repeat.NextStep)
 	}
+}
+
+func TestSingleMatchThenRecoveryDeadlineDoesNotConfirmOpen(t *testing.T) {
+	client := &currentPageURLCDPClient{runtimeBlockUntilDone: []bool{true}}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		action := NewNoteOpenActionWithState(session.page, nil)
+		clicks, probes := 0, 0
+		matched := currentFeedDetailProbe{URLMatched: true, VisibleDetailCount: 1, VisibleMatchedDetailCount: 1, StateMatched: true, Reject: "none"}
+		recovered, err := clickAndWaitWithRecovery(
+			func() error { clicks++; return nil },
+			func() error {
+				return waitFeedDetailVisibleWith(ctx, "feed-1", session.page.Err, func(attempt context.Context) (currentFeedDetailProbe, error) {
+					probes++
+					if probes == 1 {
+						return matched, nil
+					}
+					<-attempt.Done()
+					return currentFeedDetailProbe{}, attempt.Err()
+				}, func(context.Context, time.Duration, time.Duration) error { return nil })
+			},
+			func(cause error) bool {
+				return action.recoverOpenAttempt(ctx, session.page, &evalTimeoutCounter{}, "feed-1", cause)
+			},
+		)
+		if err == nil {
+			session.seenNotes = make(map[string]bool)
+			session.commitOpenedNote(Feed{ID: "feed-1"}, "", "result-1", nil, OpenedNoteContent{NoteID: "feed-1"})
+		}
+		if info := session.Info(); info.Opened || info.Read || info.CurrentFeedID != "" || len(session.timeline) != 0 {
+			t.Fatalf("未确认详情不得提交: %+v", info)
+		}
+		if err == nil || recovered != nil || clicks != 1 || client.runtimeCall != 1 {
+			t.Fatalf("clicks=%d recovery probes=%d recovered=%v err=%v", clicks, client.runtimeCall, recovered, err)
+		}
+		var primary, recovery *DetailVisibilityError
+		if !errors.As(err, &primary) || primary.phase != "primary" || primary.validSamples != 1 || primary.lastValid == nil || *primary.lastValid != matched || !errors.Is(primary, context.DeadlineExceeded) {
+			t.Fatalf("主等待必须保留截止前唯一匹配: %v", primary.Diagnostic())
+		}
+		if !errors.As(action.recoveryProbeErr, &recovery) || recovery.phase != "recovery" || recovery.validSamples != 0 || recovery.lastValid != nil || !errors.Is(recovery, context.DeadlineExceeded) {
+			t.Fatalf("恢复截止不得复用主等待样本: %v", recovery.Diagnostic())
+		}
+	})
 }
 
 func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
