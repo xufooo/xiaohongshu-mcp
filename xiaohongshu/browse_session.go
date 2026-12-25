@@ -1304,7 +1304,13 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 			}
 			s.invalidateFeedCursor()
 			opener = NewNoteOpenActionWithState(page.Context(opCtx), s.state)
-			if err := opener.OpenFromCards(opCtx, counter, feed.ID, feed.XsecToken); err != nil {
+			var trace detailWaitTrace
+			openCtx := context.WithValue(opCtx, detailWaitTraceKey{}, &trace)
+			if err := opener.OpenFromCards(openCtx, counter, feed.ID, feed.XsecToken); err != nil {
+				if trace.Primary != nil {
+					summary, _ := json.Marshal(trace)
+					logrus.Warnf("event=open_note_detail_wait_failed probes=%s", summary)
+				}
 				return fail(fmt.Errorf("open_note 卡片操作失败: %w", err))
 			}
 		}

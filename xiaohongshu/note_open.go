@@ -192,14 +192,48 @@ func waitFeedDetailVisible(ctx context.Context, page *hrod.Page, counter *evalTi
 		})
 }
 
+type detailWaitTraceKey struct{}
+type detailProbeTraceKey struct{}
+
+type detailWaitTrace struct {
+	Primary  []detailProbeTrace `json:"primary"`
+	Recovery []detailProbeTrace `json:"recovery"`
+}
+
+type detailProbeTrace struct {
+	Probe      int
+	WaitLeftUS int64
+	EvalUS     int64
+	CounterUS  int64
+	CallLeftUS int64
+	CallUS     int64
+	RawType    string
+	Context    string
+	Exception  bool
+}
+
 func probeCurrentFeedDetailWithCounter(ctx context.Context, counter *evalTimeoutCounter, page *hrod.Page, feedID string) (currentFeedDetailProbe, error) {
 	evalCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	sample, _ := ctx.Value(detailProbeTraceKey{}).(*detailProbeTrace)
+	var start time.Time
+	if sample != nil {
+		start = time.Now()
+	}
 	probe, err := probeCurrentFeedDetail(evalCtx, page, feedID)
+	if sample != nil {
+		sample.EvalUS = time.Since(start).Microseconds()
+	}
 	if counter != nil {
+		if sample != nil {
+			start = time.Now()
+		}
 		err = counter.add(ctx, err, func() error {
 			return confirmRendererAlive(ctx, page)
 		})
+		if sample != nil {
+			sample.CounterUS = time.Since(start).Microseconds()
+		}
 	}
 	return probe, normalizeCurrentDetailProbeError(ctx, err)
 }
@@ -241,6 +275,14 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	deadline := time.Now().Add(feedDetailVisibleWaitBudget)
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	var samples *[]detailProbeTrace
+	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil {
+		samples = &trace.Primary
+		if phase == "recovery" {
+			samples = &trace.Recovery
+		}
+		*samples = []detailProbeTrace{}
+	}
 	var last *currentFeedDetailProbe
 	validSamples := 0
 	var lastErr error
@@ -270,7 +312,16 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			return err
 		}
 		probes++
-		probeResult, err := probe(waitCtx)
+		probeCtx := waitCtx
+		if samples != nil {
+			end, _ := waitCtx.Deadline()
+			*samples = append(*samples, detailProbeTrace{
+				Probe: probes, WaitLeftUS: time.Until(end).Microseconds(),
+				EvalUS: -1, CounterUS: -1, CallUS: -1, CallLeftUS: -1,
+			})
+			probeCtx = context.WithValue(waitCtx, detailProbeTraceKey{}, &(*samples)[probes-1])
+		}
+		probeResult, err := probe(probeCtx)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return waitContextError(ctxErr, err)
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/cdp"
@@ -382,7 +383,28 @@ func probeCurrentFeedDetail(ctx context.Context, page *hrod.Page, feedID string)
 	if err != nil {
 		return currentFeedDetailProbe{}, fmt.Errorf("%w: %v", errPermanentCurrentDetailProbe, err)
 	}
+	sample, _ := ctx.Value(detailProbeTraceKey{}).(*detailProbeTrace)
+	var start time.Time
+	if sample != nil {
+		end, _ := ctx.Deadline()
+		start = time.Now()
+		sample.CallLeftUS = end.Sub(start).Microseconds()
+	}
 	result, err := newRuntimeEvaluate(ctx, expression).Call(page.Rod.Context(ctx))
+	if sample != nil {
+		sample.CallUS = time.Since(start).Microseconds()
+		ctxErr := ctx.Err()
+		sample.RawType = fmt.Sprintf("%T", err)
+		sample.Exception = result != nil && result.ExceptionDetails != nil
+		switch ctxErr {
+		case context.Canceled:
+			sample.Context = "canceled"
+		case context.DeadlineExceeded:
+			sample.Context = "deadline"
+		default:
+			sample.Context = "active"
+		}
+	}
 	if err != nil {
 		return currentFeedDetailProbe{}, normalizeCurrentDetailProbeError(ctx, err)
 	}

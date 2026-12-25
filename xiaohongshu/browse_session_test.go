@@ -2726,6 +2726,31 @@ func runtimeEvaluateStringResponse(t *testing.T, value string) []byte {
 	return response
 }
 
+func TestDetailWaitTraceBeforeNormalization(t *testing.T) {
+	client := &currentPageURLCDPClient{}
+	page := newCurrentPageURLSession(t, client).page
+	client.err, client.forceErr = errors.New("private-error"), true
+	var trace detailWaitTrace
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), detailWaitTraceKey{}, &trace))
+	defer cancel()
+	err := waitFeedDetailVisibleWith(ctx, "private-id", page.Err,
+		func(probeCtx context.Context) (currentFeedDetailProbe, error) {
+			cancel()
+			return probeCurrentFeedDetailWithCounter(probeCtx, &evalTimeoutCounter{}, page, "private-id")
+		}, nil)
+	if !errors.Is(err, context.Canceled) || len(trace.Primary) != 1 || trace.Recovery != nil || client.calls != 1 {
+		t.Fatalf("err=%v trace=%+v calls=%d", err, trace, client.calls)
+	}
+	p := trace.Primary[0]
+	if p.Probe != 1 || p.RawType != "*errors.errorString" || p.Context != "canceled" || p.Exception ||
+		p.WaitLeftUS <= 0 || p.CallLeftUS <= 0 || p.CallUS < 0 || p.EvalUS < p.CallUS || p.CounterUS < 0 {
+		t.Fatalf("probe=%+v", p)
+	}
+	if data, err := json.Marshal(trace); err != nil || strings.Contains(string(data), "private-") {
+		t.Fatal("invalid or unredacted trace")
+	}
+}
+
 func TestProbeCurrentFeedDetailWithCounterUsesBoundedEval(t *testing.T) {
 	validJSON := `{"url":"https://www.xiaohongshu.com/explore/feed-1","url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":1,"state_matched":true}`
 	client := &currentPageURLCDPClient{response: runtimeEvaluateStringResponse(t, validJSON)}
