@@ -19,6 +19,7 @@ import (
 	"github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
@@ -308,7 +309,7 @@ func newOfficialURLCommentPagingPage(t *testing.T, feedID string) *hrod.Page {
 	if err := page.WaitLoad(); err != nil {
 		t.Fatalf("等待官方 URL fixture 加载: %v", err)
 	}
-	return (&hrod.Page{Rod: page}).Context(context.Background())
+	return hrod.NewElement(page.MustElement("body"), humanize.New(page, humanize.Config{})).Page().Context(context.Background())
 }
 
 func commentPageRuntimeResponse(t *testing.T, snapshot commentPageDOMSnapshot) []byte {
@@ -386,7 +387,7 @@ func assertCommentPagingMainCalls(t *testing.T, client *commentPagingCDPClient, 
 		declaration := client.callFunctionDeclarations[i]
 		if !strings.HasPrefix(declaration, "function() { return (") ||
 			!strings.Contains(declaration, "(feedID) => {") ||
-			!strings.Contains(declaration, "extractComments(feedID)") ||
+			!strings.Contains(declaration, "extractComments(feedID, true)") ||
 			!strings.Contains(declaration, ").apply(this, arguments) }") {
 			t.Fatalf("分页主调用 FunctionDeclaration 错误: %q", declaration)
 		}
@@ -1157,8 +1158,8 @@ func TestExtractCommentsPageExecutesPaginationJS(t *testing.T) {
 		t.Fatalf("父评论快照错误: %+v", snapshot.Comments)
 	}
 	parent := snapshot.Comments[0]
-	wantIDs := []string{"reply-1", "reply-1", "", "reply-seen", "reply-2", "reply-3"}
-	if parent.SubCommentCount != "6" || len(parent.SubComments) != len(wantIDs) || snapshot.Progress.Total != 7 {
+	wantIDs := []string{"reply-1", "reply-seen", "reply-2", "reply-3"}
+	if parent.SubCommentCount != "4" || len(parent.SubComments) != len(wantIDs) || snapshot.Progress.Total != 7 {
 		t.Fatalf("DOM 子评论快照或评论总数错误: snapshot=%+v", snapshot)
 	}
 	for i, want := range wantIDs {
@@ -1314,8 +1315,8 @@ func TestExtractCommentsPageOfficialURLCoverage(t *testing.T) {
 		t.Fatalf("正向评论快照错误: %+v", snapshot.Comments)
 	}
 	parent := snapshot.Comments[0]
-	wantIDs := []string{"reply-1", "reply-1", "", "reply-seen", "reply-2", "reply-3"}
-	if parent.SubCommentCount != "6" || len(parent.SubComments) != len(wantIDs) {
+	wantIDs := []string{"reply-1", "reply-seen", "reply-2", "reply-3"}
+	if parent.SubCommentCount != "4" || len(parent.SubComments) != len(wantIDs) {
 		t.Fatalf("正向子评论快照错误: %+v", parent.SubComments)
 	}
 	for i, wantID := range wantIDs {
@@ -1556,5 +1557,122 @@ func TestBatchCursorFeedMismatchRejected(t *testing.T) {
 	}
 	if detail != nil || cursor != nil || hasMore {
 		t.Fatal("拒绝时不得发布 data/cursor")
+	}
+}
+
+func TestCommentReplyCompletionFromDOM(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "feed-1")
+	ctx := context.Background()
+	session := &BrowseSession{page: page, currentFeedID: "feed-1", opened: true, openedNoteContent: OpenedNoteContent{NoteID: "feed-1"}}
+	for _, tc := range []struct {
+		name, total, reason string
+		limit, seen         int
+		click               bool
+	}{
+		{"unknown", "", "reply_limit_excludes_replies", 10, 1, true},
+		{"equal", "共 1 条评论", "reply_limit_excludes_replies", 10, 1, true},
+		{"hidden", "", "reply_expansion_unconfirmed", 0, 1, true},
+		{"vanished", "", "reply_expansion_unconfirmed", 0, 1, true},
+		{"expanded", "共 3 条评论", "", 0, 3, true},
+		{"partial", "", "reply_expansion_unconfirmed", 0, 3, true},
+		{"restored", "共 2 条评论", "", 0, 2, true},
+		{"retryUp", "", "", 0, 3, true},
+		{"retryDown", "", "", 0, 3, true},
+		{"duplicate", "", "reply_expansion_unconfirmed", 0, 2, true},
+		{"disabled", "", "reply_expansion_disabled", 0, 1, false},
+		{"skip", "", "reply_expansion_disabled", -1, 1, true},
+		{"empty", "", "", 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := page.Rod.Eval(`(name, total) => {
+				const root = document.querySelector("#noteContainer");
+				root.querySelector(".total").textContent = total;
+				const parent = root.querySelector(".parent-comment");
+				root.querySelector(".no-comments-text")?.remove();
+				root.querySelector(".duplicate-parent")?.remove();
+				parent.querySelector(".children-comments")?.remove();
+				parent.querySelector(".reply-container").innerHTML = '<button class="show-more">展开 12 条回复</button>';
+				if (name === "empty") {
+					parent.outerHTML = '<div class="no-comments-text">这是一片荒地</div>';
+					return;
+				}
+				if (name === "duplicate") {
+					root.insertAdjacentHTML("beforeend", '<div class="parent-comment duplicate-parent" data-id="parent-1"><div class="comment-item"></div><div class="children-comments"><div class="comment-item-sub" id="a">A</div></div></div>');
+				}
+				if (name === "hidden") {
+					parent.querySelector("button").style.visibility = "hidden";
+					root.insertAdjacentHTML("beforeend", '<div class="no-comments-text">这是一片荒地</div>');
+				}
+				if (name === "expanded" || name === "retryUp") parent.querySelector("button").textContent = "展开 2 条回复";
+				if (name === "partial") parent.querySelector("button").textContent = "展开 3 条回复";
+				if (name === "restored" || name === "retryDown") parent.querySelector("button").textContent = "展开 1 条回复";
+				parent.querySelector("button").onclick = function() {
+					this.remove();
+					parent.insertAdjacentHTML("beforeend", '<div class="children-comments"><div class="comment-item-sub" id="idx_1">invalid</div></div>');
+					if (name === "restored" || name.startsWith("retry")) parent.querySelector(".children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="a">A</div>');
+					if (name !== "expanded" && name !== "partial") return;
+					parent.querySelector(".children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="b">B</div><div class="comment-item-sub" id="a">duplicate</div>');
+					parent.querySelector(".reply-container").innerHTML = '<div class="list-container"><div class="comment-item" id="a">A</div></div>';
+				};
+			}`, tc.name, tc.total)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := CommentLoadConfig{ClickMoreReplies: tc.click, MaxRepliesThreshold: tc.limit}
+			input := &CommentCursor{FeedID: "feed-1", Round: 1}
+			if tc.name == "duplicate" {
+				input.requiredReplies = map[string]int{"parent-1": 1}
+			}
+			retry := tc.name == "retryUp" || tc.name == "retryDown"
+			if retry {
+				input.ReturnedIDs = []string{"parent-1"}
+				input.requiredReplies = map[string]int{"parent-1": 1}
+				if tc.name == "retryDown" {
+					input.requiredReplies["parent-1"] = 2
+				}
+			}
+			if tc.name == "restored" {
+				input.ReturnedIDs = []string{"parent-1", "a"}
+			}
+			outcome, err := loadCommentsBatchOutcome(ctx, page, config, input, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, next, more, err := session.completeDetailCommentsBatch(ctx, page, &evalTimeoutCounter{}, "feed-1", input, 2, config, outcome)
+			if tc.name == "duplicate" && (!outcome.progress.RepliesUnconfirmed || !outcome.progress.RemainingReplies) {
+				t.Fatalf("ambiguous parent: %+v", outcome.progress)
+			}
+			if retry || tc.name == "expanded" || tc.name == "partial" {
+				if err != nil || more == retry || !commentCursorHasProgress(input, next) || strings.Join(next.ReturnedIDs, ",") != "parent-1,a" {
+					t.Fatalf("first page: %+v more=%v err=%v", next, more, err)
+				}
+				if retry {
+					if resp == nil || resp.Comments.Complete || resp.Comments.IncompleteReason != "reply_expansion_unconfirmed" || next.requiredReplies["parent-1"] != 2 {
+						t.Fatalf("retry: %+v cursor=%+v", resp, next)
+					}
+					if _, err := page.Rod.Eval(`() => document.querySelector("#noteContainer .children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="b">B</div>')`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				input = next
+				outcome, err = loadCommentsBatchOutcome(ctx, page, config, input, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, next, more, err = session.completeDetailCommentsBatch(ctx, page, &evalTimeoutCounter{}, "feed-1", input, 2, config, outcome)
+				if tc.name == "partial" && next != nil {
+					delete(next.requiredReplies, "parent-1")
+					if input.requiredReplies["parent-1"] != 3 {
+						t.Fatal("lost or shared pending expansion")
+					}
+				}
+			}
+			if err != nil || more || resp == nil || resp.Comments.Complete != (tc.reason == "") || resp.Comments.IncompleteReason != tc.reason || resp.Comments.SeenCount != tc.seen {
+				t.Fatalf("completion: %+v more=%v err=%v", resp, more, err)
+			}
+			if tc.name == "expanded" && (!commentCursorHasProgress(input, next) || strings.Join(next.ReturnedIDs, ",") != "parent-1,a,b" || len(outcome.comments) != 1 || outcome.comments[0].ID != "b") {
+				t.Fatalf("expanded: %+v", outcome)
+			}
+		})
 	}
 }

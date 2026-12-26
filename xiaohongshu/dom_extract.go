@@ -80,32 +80,55 @@ const domNoteHelpersJS = `
 	};
 `
 
+const domReplyJS = `
+	const commentParentID = (parent) => {
+		const top = parent.querySelector(":scope > .comment-item") || parent;
+		return top.getAttribute("id") || parent.dataset?.id || parent.getAttribute("data-comment-id") || top.dataset?.id || top.getAttribute("data-comment-id") || "";
+	};
+	const replyItems = (parent) => {
+		const seen = new Set([commentParentID(parent)]);
+		const items = [];
+		for (const sub of parent.querySelectorAll(":scope > .children-comments > .comment-item-sub, :scope > .reply-container > .list-container > .comment-item")) {
+			const id = sub.getAttribute("id") || sub.dataset?.id || sub.getAttribute("data-comment-id") || "";
+			if (!id.trim() || id.startsWith("idx_") || seen.has(id)) continue;
+			const content = clean(sub.querySelector(".content, .note-text, [class*='content']")?.innerText ?? sub.innerText);
+			if (!content) continue;
+			seen.add(id);
+			items.push({sub, id, content});
+		}
+		return items;
+	};
+	const replyButtons = (parent) => Array.from(parent.querySelectorAll(":scope > .children-comments .show-more, :scope > .reply-container .show-more")).filter((btn) => {
+		const text = clean(btn.innerText || btn.textContent);
+		return btn.closest(".parent-comment") === parent && !text.includes("收起");
+	});
+`
+
 // domCommentExtractorJS 定义 extractComments(feedID)，内容逐字符源自三处相同评论遍历逻辑。
-const domCommentExtractorJS = `
-	const extractComments = (feedID) => {
+const domCommentExtractorJS = domReplyJS + `
+	const extractComments = (feedID, keepEmpty = false) => {
 		const root = uniqueDetailRoot();
 		if (!root) return [];
 		return Array.from(root.querySelectorAll(".parent-comment")).map((parent) => {
 		const top = parent.querySelector(":scope > .comment-item") || parent;
-		const content = clean(top.querySelector(".content, .note-text, [class*='content']")?.innerText || top.innerText);
+		const content = clean(top.querySelector(".content, .note-text, [class*='content']")?.innerText ?? top.innerText);
 		const user = clean(top.querySelector(".author-wrapper .name, .name, .nickname, [class*='name']")?.innerText);
 		const likeText = clean(top.querySelector(".interactions .like, .like, [class*='like']")?.innerText);
-		const subComments = Array.from(parent.querySelectorAll(":scope > .reply-container > .list-container > .comment-item")).map((sub) => {
-			const subContent = clean(sub.querySelector(".content, .note-text, [class*='content']")?.innerText || sub.innerText);
+		const subComments = replyItems(parent).map(({sub, id, content}) => {
 			const subUser = clean(sub.querySelector(".author-wrapper .name, .name, .nickname, [class*='name']")?.innerText);
 			const subLikeText = clean(sub.querySelector(".interactions .like, .like, [class*='like']")?.innerText);
 			return {
-				id: sub.getAttribute("id") || sub.dataset?.id || sub.getAttribute("data-comment-id") || "",
+				id,
 				noteId: feedID,
-				content: subContent,
+				content,
 				likeCount: (subLikeText.match(/([\d.万wWkK]+)/) || ["", ""])[1],
 				userInfo: { nickname: subUser, nickName: subUser },
 				subComments: [],
 				showTags: []
 			};
-		}).filter((subComment) => subComment.content);
+		});
 		return {
-			id: top.getAttribute("id") || parent.dataset?.id || parent.getAttribute("data-comment-id") || top.dataset?.id || top.getAttribute("data-comment-id") || "",
+			id: commentParentID(parent),
 			noteId: feedID,
 			content,
 			likeCount: (likeText.match(/([\d.万wWkK]+)/) || ["", ""])[1],
@@ -114,7 +137,7 @@ const domCommentExtractorJS = `
 			subComments,
 			showTags: []
 		};
-	}).filter((comment) => comment.content);
+	}).filter((comment) => keepEmpty || comment.content || comment.subComments.length);
 	};
 `
 
@@ -476,7 +499,7 @@ func extractCommentsPageWithProgressFromDOM(ctx context.Context, page *hrod.Page
 		if (!detailRootMatched(feedID)) { window[phaseMarker] = ""; return "__identity_conflict__"; }
 		const targetRoot = uniqueDetailRoot();
 		window[phaseMarker] = "full-scan";
-		const comments = extractComments(feedID);
+		const comments = extractComments(feedID, true);
 		window[phaseMarker] = "dom-query";
 		const totalText = (targetRoot.querySelector(".comments-container .total") ||
 			targetRoot.querySelector(".comment-total") || targetRoot.querySelector(".total"))?.innerText || "";
@@ -489,6 +512,7 @@ func extractCommentsPageWithProgressFromDOM(ctx context.Context, page *hrod.Page
 			progress: {
 				total: totalMatch ? Number(totalMatch[1]) : 0,
 				atEnd: /THE\s*END/i.test(endText),
+				remainingReplies: Array.from(targetRoot.querySelectorAll(".parent-comment")).some((parent) => replyButtons(parent).length > 0),
 				noComments: noCommentsText.includes("这是一片荒地"),
 			},
 		});

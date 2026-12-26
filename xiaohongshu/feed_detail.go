@@ -49,10 +49,12 @@ type CommentCursor struct {
 	ReturnedIDs []string  `json:"returned_ids"` // 已返回的评论ID
 	ExpandRound int       `json:"expand_round"` // 已完成的展开轮次
 	CreatedAt   time.Time `json:"created_at"`
+
+	requiredReplies map[string]int
 }
 
 func isValidCommentCursorID(id string) bool {
-	return id != "" && !strings.HasPrefix(id, "idx_")
+	return strings.TrimSpace(id) != "" && !strings.HasPrefix(id, "idx_")
 }
 
 func commentCursorEffectiveIDs(cursor *CommentCursor) map[string]struct{} {
@@ -289,9 +291,11 @@ func normalizeCommentLoadConfig(config CommentLoadConfig) CommentLoadConfig {
 // commentProgress is collected in one browser evaluation. Keeping the check in
 // the browser avoids several round trips per scroll on slower devices.
 type commentProgress struct {
-	Total      int  `json:"total"`
-	AtEnd      bool `json:"atEnd"`
-	NoComments bool `json:"noComments"`
+	Total              int  `json:"total"`
+	AtEnd              bool `json:"atEnd"`
+	NoComments         bool `json:"noComments"`
+	RemainingReplies   bool `json:"remainingReplies"`
+	RepliesUnconfirmed bool `json:"-"`
 }
 
 type commentBatchOutcome struct {
@@ -392,6 +396,13 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 		}
 	}
 
+	requiredReplies := make(map[string]int)
+	if cursor != nil {
+		for id, required := range cursor.requiredReplies {
+			requiredReplies[id] = required
+		}
+	}
+	batchCursor.requiredReplies = requiredReplies
 	collect := func(limit int) ([]Comment, bool, commentProgress, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, false, commentProgress{}, err
@@ -404,6 +415,8 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 			return nil, false, commentProgress{}, err
 		}
 
+		confirmReplyGrowth(requiredReplies, snapshot.Comments)
+		snapshot.Progress.RepliesUnconfirmed = len(requiredReplies) > 0
 		comments := flattenComments(snapshot.Comments)
 		snapshot.Comments = nil
 		batchCapacity := min(max(limit, 0), len(comments))
@@ -479,7 +492,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 	batch = append(batch, more...)
 
 	// 无评论（荒地）时直接返回空，避免空转。
-	if progress.NoComments {
+	if progress.empty(len(batchCursor.ReturnedIDs)) && !moreVisible {
 		logrus.Info("✓ 笔记无评论（荒地），跳过加载")
 		return newOutcome(batch, batchCursor, false), nil
 	}
@@ -507,21 +520,22 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 				// 点完 collect 后 continue 下一轮重新查询，保证坐标最新（对齐 pre 语义）。
 				// 点击条件不满足（replyStall/8次上限）时**不 continue**，落到滚动路径打破空转。
 				if canClickReplies(replyStall, replyClicksTotal, config.MaxRepliesThreshold) {
-					before, countErr := countReplyItems(ctx, page, button.ParentIndex)
+					before, countErr := countReplyItems(ctx, page, button.ParentID)
 					if countErr != nil {
 						if isEvalTimeout(countErr) {
 							logrus.Warnf("回复计数超时，继续: %v", countErr)
-							before = 0
+							before = button.Before
 						} else {
 							return partialOrError(fmt.Errorf("回复计数失败: %w", countErr))
 						}
 					}
+					button.requireGrowth(requiredReplies, before)
 					if err := clickShowMoreButton(page, button); err != nil {
 						return partialOrError(fmt.Errorf("回复展开点击失败: %w", err))
 					}
 					replyClicksTotal++
 					batchCursor.ExpandRound++
-					if waitErr := waitReplyItemsChanged(ctx, page, button.ParentIndex, before, 3*time.Second); waitErr != nil {
+					if waitErr := waitReplyItemsChanged(ctx, page, button.ParentID, before, 3*time.Second); waitErr != nil {
 						// 对齐 pre：wait 失败（含增长停滞）只标记 replyStall，不 break，
 						// collect 后 continue 下一轮；下一轮受限时走 pre 式 return 路径。
 						logrus.Warnf("等待回复增长: %v", waitErr)
@@ -620,7 +634,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 		// （如 434 评帖 144 父+290 子）只能读到滚动碰到的部分，漏掉未展开的子评论。
 		// 对齐 pre：无条件兜底（含 stall/受限后走收尾的情况），按钮耗尽或 20 轮上限由
 		// clickMoreReplies 内部处理，之后 idsGrew 判定决定续页/读完/无进展。
-		if err := clickMoreReplies(ctx, page, config.MaxRepliesThreshold, remaining); err != nil {
+		if err := clickMoreReplies(ctx, page, config.MaxRepliesThreshold, remaining, requiredReplies); err != nil {
 			return partialOrError(fmt.Errorf("全量展开子评论失败: %w", err))
 		}
 		m, moreVisible2, collectedProgress, collectErr2 := collect(maxItems - len(batch))
@@ -665,11 +679,15 @@ func commentBatchKey(_ int, comment Comment) string {
 	return ""
 }
 
+func (p commentProgress) empty(seen int) bool {
+	return p.NoComments && seen == 0 && !p.RemainingReplies && !p.RepliesUnconfirmed
+}
+
 func decideCommentCompletion(progress commentProgress, config CommentLoadConfig, totalItems, seenCount int, hasMore bool) (bool, string, bool) {
 	if hasMore {
 		return false, "more_comments_available", false
 	}
-	if progress.NoComments {
+	if progress.empty(seenCount) {
 		return true, "", false
 	}
 	if !progress.AtEnd {
@@ -677,6 +695,12 @@ func decideCommentCompletion(progress commentProgress, config CommentLoadConfig,
 	}
 	if !config.ClickMoreReplies || config.MaxRepliesThreshold == -1 {
 		return false, "reply_expansion_disabled", false
+	}
+	if progress.RemainingReplies && config.MaxRepliesThreshold > 0 {
+		return false, "reply_limit_excludes_replies", false
+	}
+	if progress.RemainingReplies || progress.RepliesUnconfirmed {
+		return false, "reply_expansion_unconfirmed", false
 	}
 	if config.MaxRepliesThreshold == 0 {
 		if totalItems > 0 && seenCount < totalItems {
@@ -777,29 +801,30 @@ func scrollNoteScrollerMoved(ctx context.Context, page *hrod.Page, delta float64
 	return state.Moved, nil
 }
 
-func countReplyItems(ctx context.Context, page *hrod.Page, parentIndex int) (int, error) {
-	val, err := evalQuick(ctx, page, `(parentIndex) => {
-		const parent = document.querySelectorAll(".parent-comment")[parentIndex];
-		if (!parent) return -1;
-		return parent.querySelectorAll(":scope > .children-comments > .comment-item-sub, :scope > .reply-container > .list-container > .comment-item").length;
-	}`, parentIndex)
+func countReplyItems(ctx context.Context, page *hrod.Page, parentID string) (int, error) {
+	val, err := evalQuick(ctx, page, `(parentID) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+domCleanJS+domReplyJS+`
+		const root = uniqueDetailRoot();
+		if (!root) return -1;
+		const parents = Array.from(root.querySelectorAll(".parent-comment")).filter((el) => commentParentID(el) === parentID);
+		return parents.length === 1 ? replyItems(parents[0]).length : -1;
+	}`, parentID)
 	if err != nil {
 		return 0, err
 	}
 	count := int(val.Value.Int())
 	if count < 0 {
-		return 0, fmt.Errorf("父评论不存在: index=%d", parentIndex)
+		return 0, fmt.Errorf("父评论不存在或不唯一")
 	}
 	return count, nil
 }
 
-func waitReplyItemsChanged(ctx context.Context, page *hrod.Page, parentIndex, before int, timeout time.Duration) error {
+func waitReplyItemsChanged(ctx context.Context, page *hrod.Page, parentID string, before int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	var cur int
 	for time.Now().Before(deadline) {
 		var err error
-		cur, err = countReplyItems(ctx, page, parentIndex)
+		cur, err = countReplyItems(ctx, page, parentID)
 		if err != nil {
 			lastErr = err
 		} else if cur > before {
@@ -816,9 +841,36 @@ func waitReplyItemsChanged(ctx context.Context, page *hrod.Page, parentIndex, be
 }
 
 type showMoreButtonSnapshot struct {
-	Text        string `json:"text"`
-	Count       int    `json:"count"`
-	ParentIndex int    `json:"parentIndex"`
+	Text     string `json:"text"`
+	Count    int    `json:"count"`
+	ParentID string `json:"parentID"`
+	Before   int    `json:"before"`
+}
+
+func (b showMoreButtonSnapshot) requireGrowth(required map[string]int, before int) {
+	required[b.ParentID] = max(required[b.ParentID], before+max(1, b.Count))
+}
+
+func confirmReplyGrowth(required map[string]int, comments []Comment) {
+	if len(required) == 0 {
+		return
+	}
+	counts := make(map[string]int, len(required))
+	for _, parent := range comments {
+		if _, pending := required[parent.ID]; !pending {
+			continue
+		}
+		if _, duplicate := counts[parent.ID]; duplicate {
+			counts[parent.ID] = -1
+		} else {
+			counts[parent.ID] = len(parent.SubComments)
+		}
+	}
+	for id, count := range counts {
+		if count >= required[id] {
+			delete(required, id)
+		}
+	}
 }
 
 // canClickReplies 判定本轮是否允许继续点击"展开子评论"按钮。
@@ -831,7 +883,7 @@ func canClickReplies(replyStall bool, clicked int, maxRepliesThreshold int) bool
 	return clicked < 8 || maxRepliesThreshold == 0
 }
 
-func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold int, remainingDeadline func() time.Duration) error {
+func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold int, remainingDeadline func() time.Duration, requiredReplies map[string]int) error {
 	const maxRounds = 20
 	clicked := 0
 	for i := 0; i < maxRounds; i++ {
@@ -853,15 +905,19 @@ func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold 
 			return nil
 		}
 		logrus.Infof("点击展开子评论: %s", button.Text)
-		before, err := countReplyItems(ctx, page, button.ParentIndex)
+		before, err := countReplyItems(ctx, page, button.ParentID)
 		if err != nil {
+			if !isEvalTimeout(err) {
+				return err
+			}
 			logrus.Warnf("获取展开前子评论数量失败: %v", err)
-			before = 0
+			before = button.Before
 		}
+		button.requireGrowth(requiredReplies, before)
 		if err := clickShowMoreButton(page, button); err != nil {
 			return err
 		}
-		waitErr := waitReplyItemsChanged(ctx, page, button.ParentIndex, before, 7*time.Second)
+		waitErr := waitReplyItemsChanged(ctx, page, button.ParentID, before, 7*time.Second)
 		if waitErr != nil {
 			// 对齐 pre：wait 失败只记录，继续下一轮（20 轮上限兜底）。
 			logrus.Debugf("等待子评论增长超时，继续下一轮: %v", waitErr)
@@ -878,25 +934,28 @@ func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold 
 // nextShowMoreButton 单次 Eval 返回第一个合格"展开子评论"按钮的坐标/父评论索引/文本/数量，
 // 并在 Eval 内将按钮滚动到评论区容器可见区域（pre 验证过的定位方式）。
 func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshold int) (*showMoreButtonSnapshot, error) {
-	result, err := evalQuick(ctx, page, `(maxRepliesThreshold) => {
-		const clean = (value) => (value || "").replace(/\s+/g, " ").trim();
+	result, err := evalQuick(ctx, page, `(maxRepliesThreshold) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+domCleanJS+domReplyJS+`
 		// 清除上一轮的标记：点击改用元素级（rod 会按点击当刻的盒子重新定位）。
 		document.querySelectorAll('[data-xhs-mcp-show-more]').forEach((el) => el.removeAttribute('data-xhs-mcp-show-more'));
 		// reply_limit=-1：一个子评论都不展开（跳过所有展开按钮）。
 		if (maxRepliesThreshold === -1) return "";
-		const scroller = document.querySelector(".note-scroller");
-		const parents = Array.from(document.querySelectorAll(".parent-comment"));
-		const buttons = parents
-			.flatMap((parent) => Array.from(parent.querySelectorAll(":scope > .children-comments .show-more, :scope > .reply-container .show-more")));
+		const root = uniqueDetailRoot();
+		if (!root) return "";
+		const scroller = root.querySelector(".note-scroller");
+		const parents = Array.from(root.querySelectorAll(".parent-comment"));
+		const counts = new Map();
+		for (const parent of parents) {
+			const id = commentParentID(parent);
+			counts.set(id, (counts.get(id) || 0) + 1);
+		}
+		const buttons = parents.flatMap(replyButtons);
 		for (const btn of buttons) {
 			const text = clean(btn.innerText || btn.textContent);
-			if (!text) continue;
-			if (!text.includes("展开") || text.includes("收起")) continue;
+			if (!text.includes("展开")) continue;
 			const parent = btn.closest(".parent-comment");
-			const parentIndex = parents.indexOf(parent);
-			if (parentIndex < 0) continue;
-			let rect = btn.getBoundingClientRect();
-			if (rect.width <= 0 || rect.height <= 0) continue;
+			const parentID = commentParentID(parent);
+			if (!parentID.trim() || parentID.startsWith("idx_")) continue;
+			if (counts.get(parentID) !== 1 || !visibleWithSize(btn)) continue;
 			const match = text.match(/(\d+(?:\.\d+)?)\s*([万千])?/);
 			let count = match ? Number(match[1]) : 0;
 			if (match?.[2] === "万") count *= 10000;
@@ -904,19 +963,19 @@ func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshol
 			count = Math.floor(count);
 			if (maxRepliesThreshold > 0 && count > maxRepliesThreshold) continue;
 			btn.scrollIntoView({ block: "center", inline: "nearest" });
-			rect = btn.getBoundingClientRect();
 			if (scroller) {
+				const rect = btn.getBoundingClientRect();
 				const sRect = scroller.getBoundingClientRect();
 				const visibleTop = Math.max(0, sRect.top);
 				const visibleBottom = Math.min(window.innerHeight, sRect.bottom);
 				if (rect.top < visibleTop || rect.bottom > visibleBottom) {
 					scroller.scrollBy(0, rect.top - sRect.top - sRect.height / 2 + rect.height / 2);
-					rect = btn.getBoundingClientRect();
 				}
 			}
-			if (rect.width <= 0 || rect.height <= 0) continue;
+			if (!visibleWithSize(btn)) continue;
+			if (!/^展开\s*\d+\s*条?\s*(回复|评论)$/.test(text) || !Number.isSafeInteger(count)) count = 0;
 			btn.setAttribute("data-xhs-mcp-show-more", "1");
-			return JSON.stringify({ text, count, parentIndex });
+			return JSON.stringify({ text, count, parentID, before: replyItems(parent).length });
 		}
 		return "";
 	}`, maxRepliesThreshold)
