@@ -3532,6 +3532,33 @@ func TestGuidanceNeverRecommendsTheToolJustCalled(t *testing.T) {
 	}
 }
 
+func TestPollOpenTargetIdentityDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		timeout, interval time.Duration
+		wantCalls         int
+		wantErr           error
+	}{
+		{"expired after mismatch", 100 * time.Millisecond, 500 * time.Millisecond, 1, ErrDetailIdentityConflict},
+		{"matched before deadline", time.Second, 100 * time.Millisecond, 2, nil},
+		{"expired on entry", 0, 500 * time.Millisecond, 0, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &currentPageURLCDPClient{runtimeResponses: [][]byte{
+				runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-2", false, 1, 0),
+				runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-1", true, 1, 1),
+			}}
+			session := newCurrentPageURLSession(t, client)
+			synctest.Test(t, func(t *testing.T) {
+				err := pollOpenTargetIdentity(context.Background(), &evalTimeoutCounter{}, session.page, "feed-1", tc.timeout, tc.interval)
+				if client.runtimeCall != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("calls=%d err=%v, want calls=%d err=%v", client.runtimeCall, err, tc.wantCalls, tc.wantErr)
+				}
+			})
+		})
+	}
+}
+
 func TestSingleMatchThenRecoveryDeadlineDoesNotConfirmOpen(t *testing.T) {
 	client := &currentPageURLCDPClient{runtimeBlockUntilDone: []bool{true}}
 	session := newCurrentPageURLSession(t, client)

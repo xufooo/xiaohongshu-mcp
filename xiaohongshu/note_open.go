@@ -472,6 +472,12 @@ func pollOpenTargetIdentity(ctx context.Context, counter *evalTimeoutCounter, pa
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !time.Now().Before(deadline) {
+			if lastErr != nil {
+				return lastErr
+			}
+			return context.DeadlineExceeded
+		}
 		if err := assertOpenTargetIdentity(ctx, counter, page, feedID); err == nil {
 			if !time.Now().Before(deadline) {
 				return context.DeadlineExceeded
