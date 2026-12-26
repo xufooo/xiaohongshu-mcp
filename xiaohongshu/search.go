@@ -304,11 +304,19 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	postSearchCounter := &evalTimeoutCounter{}
 	aiChat, err := readAIResponseFromState(ctx, page, postSearchCounter, previousAIState)
 	if err != nil {
-		if isFatalWaitError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		fatal := isFatalWaitError(err)
+		ctxErr := ctx.Err()
+		if !fatal && ctxErr != nil {
+			err = ctxErr
+		}
+		if fatal || ctxErr != nil || errors.Is(err, context.Canceled) {
 			if markTimeoutStages {
 				err = searchDeadlineStage("search.ai_read", err)
 			}
 			return SearchPageResult{}, err
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return result, nil
 		}
 		logrus.WithError(err).Warn("读取搜索页 AI 回复失败")
 		return result, nil

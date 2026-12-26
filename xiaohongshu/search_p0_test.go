@@ -41,6 +41,7 @@ type searchP0CDPClient struct {
 	collectionErr        error
 	homeReadErr          error
 	aiProbeErr           error
+	aiProbeHook          func(context.Context, int) ([]byte, error)
 	endSignalErr         error
 	aiProbes             int
 	aiProbeExpressions   []string
@@ -111,6 +112,9 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		case strings.Contains(request.Expression, "const search = unwrapRef(window.__INITIAL_STATE__?.search)"):
 			c.aiProbes++
 			c.aiProbeExpressions = append(c.aiProbeExpressions, request.Expression)
+			if c.aiProbeHook != nil {
+				return c.aiProbeHook(ctx, c.aiProbes)
+			}
 			if c.aiProbeErr != nil {
 				return nil, c.aiProbeErr
 			}

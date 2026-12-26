@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -496,6 +497,84 @@ func TestSearchBatchWithAIStageFailuresUseRealCallChain(t *testing.T) {
 			assertFocusedSearchResults(t, session, false)
 			if len(session.opToken) != 1 {
 				t.Fatal("failed staged search did not release the operation token")
+			}
+		})
+	}
+}
+
+func TestSearchBatchWithAIPostCollectDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active bool
+		parent error
+		inject error
+		want   error
+	}{
+		{name: "inactive local timeout"},
+		{name: "active without reply", active: true, inject: context.DeadlineExceeded},
+		{name: "parent deadline", parent: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "parent canceled", parent: context.Canceled, want: context.Canceled},
+		{name: "independent cancel", inject: context.Canceled, want: context.Canceled},
+		{name: "fatal deadline", inject: fatalWait(context.DeadlineExceeded), want: context.DeadlineExceeded},
+		{name: "renderer fatal", inject: ErrFatalRendererError, want: ErrFatalRendererError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+			session := newFocusedSearchBatchSession(t, client)
+			client.targetCalls, client.collections, client.aiProbes = 0, 0, 0
+			client.aiProbeExpressions = nil
+			limit := 15 * time.Second
+			if tc.parent == context.DeadlineExceeded {
+				limit = time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			client.aiProbeHook = func(eval context.Context, n int) ([]byte, error) {
+				if n == 1 {
+					client.searchKeyword = "new"
+					return []byte(fmt.Sprintf(`{"result":{"type":"string","value":"{\"active\":%t}"}}`, tc.active)), nil
+				}
+				if tc.inject != nil {
+					return nil, tc.inject
+				}
+				if tc.parent == context.Canceled {
+					cancel()
+				}
+				select {
+				case <-eval.Done():
+					return nil, eval.Err()
+				case <-time.After(8 * time.Second):
+					t.Error("AI evaluation context did not end")
+					return nil, context.Canceled
+				}
+			}
+			result, next, more, err := session.SearchBatchWithAI(ctx, "new", nil, nil, 1)
+			exprs := client.aiProbeExpressions
+			if client.targetCalls != 2 || client.collections != 1 || client.aiProbes != 2 || len(exprs) != 2 ||
+				!strings.HasSuffix(exprs[0], "true)") || !strings.HasSuffix(exprs[1], "false)") {
+				t.Fatalf("wrong path: targets=%d collections=%d probes=%d err=%v", client.targetCalls, client.collections, client.aiProbes, err)
+			}
+			if len(session.opToken) != 1 || ctx.Err() != tc.parent || result.AIChat != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("token=%d parent=%v AI=%v err=%v", len(session.opToken), ctx.Err(), result.AIChat, err)
+			}
+			if tc.want != nil {
+				if result.Feeds != nil || next != nil || more || isFatalWaitError(err) != isFatalWaitError(tc.inject) {
+					t.Fatalf("unexpected failure: result=%+v next=%v more=%t err=%v", result, next, more, err)
+				}
+				if tc.parent == context.DeadlineExceeded && err.Error() != "search.ai_read: context deadline exceeded" {
+					t.Fatalf("wrong deadline stage: %v", err)
+				}
+				assertFocusedSearchResults(t, session, false)
+				return
+			}
+			if len(result.Feeds) != 1 || result.Feeds[0].ID != "a" || !more || next == nil || !reflect.DeepEqual(next.ReturnedIDs, []string{"a"}) {
+				t.Fatalf("unexpected batch: result=%+v next=%v more=%t", result, next, more)
+			}
+			if got, err := session.resolveResult("0"); err != nil || got.ID != "a" {
+				t.Fatalf("new index: feed=%+v err=%v", got, err)
+			}
+			if _, err := session.resolveResult("old-0"); err == nil {
+				t.Fatal("old ID still resolves")
 			}
 		})
 	}
