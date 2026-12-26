@@ -214,6 +214,7 @@ type detailProbeTrace struct {
 	Exception  bool
 	localDeadline bool
 	fullBudget    bool
+	firstTimeout  bool
 	slow          bool
 }
 
@@ -248,6 +249,7 @@ func probeCurrentFeedDetailWithCounter(ctx context.Context, counter *evalTimeout
 		})
 		if sample != nil {
 			sample.CounterUS = time.Since(start).Microseconds()
+			sample.firstTimeout = counter.timeouts == 1
 		}
 	}
 	return probe, normalizeCurrentDetailProbeError(ctx, err)
@@ -307,6 +309,16 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	validSamples := 0
 	var lastErr error
 	matchedSamples := 0
+	stopUnmatched := func() bool {
+		if !slow || matchedSamples != 0 || time.Since(started) < feedDetailRecoveryBudget {
+			return false
+		}
+		if phase != "recovery" || probes != 1 || validSamples != 0 || !errors.Is(lastErr, errCurrentDetailEvalTimeout) {
+			return true
+		}
+		first := (*samples)[0]
+		return !first.fullBudget || !first.localDeadline || !first.firstTimeout
+	}
 	waitContextError := func(ctxErr, probeErr error) error {
 		if probeErr != nil && IsFatalRendererError(probeErr) {
 			return errors.Join(ctxErr, probeErr)
@@ -325,7 +337,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	}
 
 	for time.Now().Before(deadline) {
-		if slow && matchedSamples == 0 && time.Since(started) >= feedDetailRecoveryBudget {
+		if stopUnmatched() {
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -379,7 +391,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 				matchedSamples = 0
 			}
 		}
-		if !time.Now().Before(deadline) || slow && matchedSamples == 0 && time.Since(started) >= feedDetailRecoveryBudget {
+		if !time.Now().Before(deadline) || stopUnmatched() {
 			break
 		}
 		if err := sleep(waitCtx, 300*time.Millisecond, 500*time.Millisecond); err != nil {

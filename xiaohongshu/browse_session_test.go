@@ -1880,6 +1880,7 @@ type currentPageURLCDPClient struct {
 	runtimeBlockUntilDone []bool
 	runtimeDelays         []time.Duration
 	runtimeDeadlineErr    error
+	runtimeDeadlineIndex  int
 	runtimeCall           int
 	runtimeTimeouts       []proto.RuntimeTimeDelta
 	runtimeExpressions    []string
@@ -1942,7 +1943,7 @@ func (c *currentPageURLCDPClient) Call(ctx context.Context, _ string, method str
 			select {
 			case <-time.After(c.runtimeDelays[index]):
 			case <-ctx.Done():
-				if index == 0 && c.runtimeDeadlineErr != nil {
+				if index == c.runtimeDeadlineIndex && c.runtimeDeadlineErr != nil {
 					return nil, c.runtimeDeadlineErr
 				}
 				return nil, ctx.Err()
@@ -3567,7 +3568,14 @@ func TestSlowCardRecovery(t *testing.T) {
 		{"clipped", true, 100, nil, 6, 6, false, false, 5, 25},
 		{"masked CDP error", true, 120, errors.New("CDP failure"), 6, 6, false, false, 4, 18},
 		{"wrong second", true, 120, nil, 6, 6, true, false, 5, 0},
-		{"blocked", true, 120, nil, 20, 6, false, false, 4, 22},
+		{"blocked", true, 120, nil, 20, 20, false, false, 5, 29},
+		{"late pair", true, 120, nil, 20, 3, false, true, 6, 28},
+		{"late wrong", true, 120, nil, 20, 1, true, false, 5, 23},
+		{"late wrong second", true, 120, nil, 20, 3, true, false, 6, 28},
+		{"late single", true, 120, nil, 20, 6, false, false, 6, 30},
+		{"clipped first", true, 96, nil, 20, 6, false, false, 4, 21},
+		{"masked recovery", true, 120, errors.New("CDP failure"), 20, 6, false, false, 4, 22},
+		{"residual counter", true, 120, nil, 20, 6, false, false, 4, 22},
 		{"single match", true, 120, nil, 6, 20, false, false, 5, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3581,8 +3589,19 @@ func TestSlowCardRecovery(t *testing.T) {
 				client.runtimeDelays[0] = 4900 * time.Millisecond
 				client.runtimeResponses[0] = match
 			}
+			if tc.name == "masked recovery" {
+				client.runtimeDeadlineIndex = 3
+			}
+			if tc.calls == 6 {
+				delay := 3 * second
+				if tc.name == "late single" {
+					delay = 20 * second
+				}
+				client.runtimeDelays = append(client.runtimeDelays, delay)
+				client.runtimeResponses = append(client.runtimeResponses, match)
+			}
 			if tc.wrong {
-				client.runtimeResponses[4] = runtimeFeedDetailResponse(t, "", false, 1, 1)
+				client.runtimeResponses[tc.calls-1] = runtimeFeedDetailResponse(t, "", false, 1, 1)
 			}
 			session := newCurrentPageURLSession(t, client)
 			synctest.Test(t, func(t *testing.T) {
@@ -3606,17 +3625,56 @@ func TestSlowCardRecovery(t *testing.T) {
 				cause, err := clickAndWaitWithRecovery(
 					func() error { clicks++; return nil },
 					func() error { return waitFeedDetailVisible(ctx, page, counter, "feed-1") },
-					func(err error) bool { return a.recoverOpenAttempt(ctx, page, counter, "feed-1", err) },
+					func(err error) bool {
+						if tc.name == "residual counter" {
+							counter.timeouts++
+						}
+						return a.recoverOpenAttempt(ctx, page, counter, "feed-1", err)
+					},
 				)
 				elapsed := time.Since(start)
 				if clicks != 1 || (err == nil) != tc.wantOK || (cause != nil) != tc.wantOK || client.runtimeCall != tc.calls || len(trace.Primary) != 3 {
 					t.Fatalf("clicks=%d calls=%d elapsed=%v err=%v trace=%+v", clicks, client.runtimeCall, elapsed, err, trace)
 				}
-				if tc.elapsed != 0 && elapsed != tc.elapsed*second || tc.wantOK && (elapsed < 27300*time.Millisecond || elapsed > 27500*time.Millisecond) {
+				base := tc.elapsed * second
+				var gaps time.Duration
+				switch tc.name {
+				case "slow pair", "wrong second":
+					base, gaps = 27*second, 1
+				case "blocked", "late wrong":
+					gaps = 1
+				case "late pair", "late wrong second":
+					gaps = 2
+				case "single match":
+					base, gaps = 28*second, 1
+				}
+				if elapsed < base+gaps*300*time.Millisecond || elapsed > base+gaps*500*time.Millisecond {
 					t.Fatalf("elapsed=%v", elapsed)
 				}
-				for _, timeout := range client.runtimeTimeouts {
-					if timeout <= 0 || timeout > 5000 {
+				if !tc.wantOK && tc.name != "parent cancel" {
+					terminal := "transient_error"
+					if tc.wrong {
+						terminal = "unmatched"
+					}
+					var failure *DetailVisibilityError
+					if !errors.As(a.recoveryProbeErr, &failure) || failure.phase != "recovery" || failure.probeTerminal != terminal {
+						t.Fatalf("recovery=%v", a.recoveryProbeErr)
+					}
+				}
+				for _, method := range client.methodHistory {
+					if method == "Browser.getVersion" {
+						t.Fatal(method)
+					}
+				}
+				samples := append(trace.Primary, trace.Recovery...)
+				if len(samples) != tc.calls || len(client.runtimeExpressions) != tc.calls || len(client.runtimeTimeouts) != tc.calls {
+					t.Fatalf("samples=%d methods=%v", len(samples), client.methodHistory)
+				}
+				for i, timeout := range client.runtimeTimeouts {
+					if !strings.Contains(client.runtimeExpressions[i], xhsProbeFeedMatchJS) {
+						t.Fatalf("unexpected Eval %d", i)
+					}
+					if timeout <= 0 || timeout > 5000 || timeout > proto.RuntimeTimeDelta(samples[i].CallLeftUS+1)/1000 {
 						t.Fatalf("JS timeout=%v", timeout)
 					}
 				}
