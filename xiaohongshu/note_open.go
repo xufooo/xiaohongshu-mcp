@@ -18,6 +18,7 @@ type NoteOpenAction struct {
 	state            *ActionStateStore
 	recoveryErr      error
 	recoveryProbeErr error
+	slowCardRecovery bool
 }
 
 func NewNoteOpenActionWithState(page *hrod.Page, state *ActionStateStore) *NoteOpenAction {
@@ -198,6 +199,7 @@ type detailProbeTraceKey struct{}
 type detailWaitTrace struct {
 	Primary  []detailProbeTrace `json:"primary"`
 	Recovery []detailProbeTrace `json:"recovery"`
+	slow     bool
 }
 
 type detailProbeTrace struct {
@@ -210,17 +212,30 @@ type detailProbeTrace struct {
 	RawType    string
 	Context    string
 	Exception  bool
+	localDeadline bool
+	fullBudget    bool
+	slow          bool
 }
 
 func probeCurrentFeedDetailWithCounter(ctx context.Context, counter *evalTimeoutCounter, page *hrod.Page, feedID string) (currentFeedDetailProbe, error) {
-	evalCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	sample, _ := ctx.Value(detailProbeTraceKey{}).(*detailProbeTrace)
+	budget := 5 * time.Second
+	if sample != nil && sample.slow {
+		budget = 7 * time.Second
+	}
+	end := time.Now().Add(budget)
+	evalCtx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
 	var start time.Time
 	if sample != nil {
+		actual, _ := evalCtx.Deadline()
+		sample.fullBudget = actual.Equal(end)
 		start = time.Now()
 	}
 	probe, err := probeCurrentFeedDetail(evalCtx, page, feedID)
+	if sample != nil && sample.slow && err == nil && !time.Now().Before(end) {
+		err = context.DeadlineExceeded
+	}
 	if sample != nil {
 		sample.EvalUS = time.Since(start).Microseconds()
 	}
@@ -276,10 +291,15 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	var samples *[]detailProbeTrace
+	slow := false
 	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil {
 		samples = &trace.Primary
 		if phase == "recovery" {
 			samples = &trace.Recovery
+			slow = trace.slow
+			if slow {
+				deadline, _ = waitCtx.Deadline()
+			}
 		}
 		*samples = []detailProbeTrace{}
 	}
@@ -305,6 +325,9 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	}
 
 	for time.Now().Before(deadline) {
+		if slow && matchedSamples == 0 && time.Since(started) >= feedDetailRecoveryBudget {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return waitContextError(err, nil)
 		}
@@ -316,6 +339,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		if samples != nil {
 			end, _ := waitCtx.Deadline()
 			*samples = append(*samples, detailProbeTrace{
+				slow: slow,
 				Probe: probes, WaitLeftUS: time.Until(end).Microseconds(),
 				EvalUS: -1, CounterUS: -1, CallUS: -1, CallLeftUS: -1,
 			})
@@ -324,6 +348,14 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		probeResult, err := probe(probeCtx)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return waitContextError(ctxErr, err)
+		}
+		if slow && !time.Now().Before(deadline) {
+			return waitContextError(context.DeadlineExceeded, err)
+		}
+		if slow && err == nil {
+			if pageFailure := pageErr(); pageFailure != nil {
+				return pageFailure
+			}
 		}
 		if err != nil {
 			matchedSamples = 0
@@ -347,7 +379,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 				matchedSamples = 0
 			}
 		}
-		if !time.Now().Before(deadline) {
+		if !time.Now().Before(deadline) || slow && matchedSamples == 0 && time.Since(started) >= feedDetailRecoveryBudget {
 			break
 		}
 		if err := sleep(waitCtx, 300*time.Millisecond, 500*time.Millisecond); err != nil {
@@ -364,6 +396,21 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		return newDetailVisibilityWaitError(phase, "transient_error", lastErr, probes, validSamples, last)
 	}
 	return newDetailVisibilityWaitError(phase, "unmatched", nil, probes, validSamples, last)
+}
+
+func eligibleForSlowDetailRecovery(trace *detailWaitTrace, cause error) bool {
+	var failure *DetailVisibilityError
+	if trace == nil || !errors.As(cause, &failure) || failure.phase != "primary" ||
+		failure.probeTerminal != "transient_error" || failure.validSamples != 0 ||
+		failure.probes == 0 || failure.probes != len(trace.Primary) || !trace.Primary[0].fullBudget {
+		return false
+	}
+	for i, sample := range trace.Primary {
+		if !sample.localDeadline || !sample.fullBudget && i != len(trace.Primary)-1 {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string, cause error) bool {
@@ -388,7 +435,26 @@ func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page
 		}
 		return false
 	}
-	recoveryCtx, cancel := context.WithTimeout(ctx, feedDetailRecoveryBudget)
+	now := time.Now()
+	deadline := now.Add(feedDetailRecoveryBudget)
+	trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace)
+	if a != nil && a.slowCardRecovery && eligibleForSlowDetailRecovery(trace, cause) {
+		pageCtx := page.Rod.GetContext()
+		limit := now.Add(15 * time.Second)
+		if end, ok := ctx.Deadline(); ok && end.Add(-75*time.Second).Before(limit) {
+			limit = end.Add(-75 * time.Second)
+		}
+		if end, ok := pageCtx.Deadline(); ok && end.Before(limit) {
+			limit = end
+		}
+		if limit.After(deadline) {
+			deadline = limit
+			ctx = pageCtx
+			trace.slow = true
+			defer func() { trace.slow = false }()
+		}
+	}
+	recoveryCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	err := waitFeedDetailVisibleWithMatcherPhase(
 		recoveryCtx,

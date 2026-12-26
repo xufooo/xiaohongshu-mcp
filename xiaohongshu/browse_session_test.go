@@ -1878,6 +1878,8 @@ type currentPageURLCDPClient struct {
 	response              []byte
 	runtimeResponses      [][]byte
 	runtimeBlockUntilDone []bool
+	runtimeDelays         []time.Duration
+	runtimeDeadlineErr    error
 	runtimeCall           int
 	runtimeTimeouts       []proto.RuntimeTimeDelta
 	runtimeExpressions    []string
@@ -1936,6 +1938,16 @@ func (c *currentPageURLCDPClient) Call(ctx context.Context, _ string, method str
 	case "Runtime.evaluate":
 		index := c.runtimeCall
 		c.runtimeCall++
+		if index < len(c.runtimeDelays) {
+			select {
+			case <-time.After(c.runtimeDelays[index]):
+			case <-ctx.Done():
+				if index == 0 && c.runtimeDeadlineErr != nil {
+					return nil, c.runtimeDeadlineErr
+				}
+				return nil, ctx.Err()
+			}
+		}
 		if index < len(c.runtimeBlockUntilDone) && c.runtimeBlockUntilDone[index] {
 			if c.runtimeStarted != nil {
 				select {
@@ -3529,6 +3541,87 @@ func TestGuidanceNeverRecommendsTheToolJustCalled(t *testing.T) {
 	repeat := searched.Guidance("search_feeds", nil)
 	if repeat.NextStep == nil || repeat.NextStep.Tool != "search_feeds" {
 		t.Fatalf("无结果时没有别的候选，仍应推荐 search_feeds: %+v", repeat.NextStep)
+	}
+}
+
+func TestSlowCardRecovery(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		parent   time.Duration
+		raw      error
+		first    time.Duration
+		last     time.Duration
+		wrong    bool
+		wantOK   bool
+		calls    int
+		elapsed  time.Duration
+	}{
+		{"slow pair", true, 120, nil, 6, 6, false, true, 5, 0},
+		{"ordinary", false, 120, nil, 6, 6, false, false, 4, 18},
+		{"primary match", true, 120, nil, 6, 6, false, false, 4, 18},
+		{"parent cancel", true, 120, nil, 6, 6, false, false, 4, 17},
+		{"page limit", true, 120, nil, 6, 6, false, false, 4, 20},
+		{"reserve", true, 93, nil, 6, 6, false, false, 4, 18},
+		{"clipped", true, 100, nil, 6, 6, false, false, 5, 25},
+		{"masked CDP error", true, 120, errors.New("CDP failure"), 6, 6, false, false, 4, 18},
+		{"wrong second", true, 120, nil, 6, 6, true, false, 5, 0},
+		{"blocked", true, 120, nil, 20, 6, false, false, 4, 22},
+		{"single match", true, 120, nil, 6, 20, false, false, 5, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match := runtimeFeedDetailResponse(t, "", true, 1, 1)
+			client := &currentPageURLCDPClient{
+				runtimeResponses:   [][]byte{nil, nil, nil, match, match},
+				runtimeDelays:      []time.Duration{20 * second, 20 * second, 20 * second, tc.first * second, tc.last * second},
+				runtimeDeadlineErr: tc.raw,
+			}
+			if tc.name == "primary match" {
+				client.runtimeDelays[0] = 4900 * time.Millisecond
+				client.runtimeResponses[0] = match
+			}
+			if tc.wrong {
+				client.runtimeResponses[4] = runtimeFeedDetailResponse(t, "", false, 1, 1)
+			}
+			session := newCurrentPageURLSession(t, client)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), tc.parent*second)
+				defer cancel()
+				trace := &detailWaitTrace{}
+				ctx = context.WithValue(ctx, detailWaitTraceKey{}, trace)
+				if tc.name == "parent cancel" {
+					time.AfterFunc(17*second, cancel)
+				}
+				pageBudget := 60 * second
+				if tc.name == "page limit" {
+					pageBudget = 20 * second
+				}
+				page := session.page.Context(ctx).Timeout(pageBudget)
+				a := NewNoteOpenActionWithState(page, nil)
+				a.slowCardRecovery = tc.enabled
+				counter := &evalTimeoutCounter{}
+				clicks := 0
+				start := time.Now()
+				cause, err := clickAndWaitWithRecovery(
+					func() error { clicks++; return nil },
+					func() error { return waitFeedDetailVisible(ctx, page, counter, "feed-1") },
+					func(err error) bool { return a.recoverOpenAttempt(ctx, page, counter, "feed-1", err) },
+				)
+				elapsed := time.Since(start)
+				if clicks != 1 || (err == nil) != tc.wantOK || (cause != nil) != tc.wantOK || client.runtimeCall != tc.calls || len(trace.Primary) != 3 {
+					t.Fatalf("clicks=%d calls=%d elapsed=%v err=%v trace=%+v", clicks, client.runtimeCall, elapsed, err, trace)
+				}
+				if tc.elapsed != 0 && elapsed != tc.elapsed*second || tc.wantOK && (elapsed < 27300*time.Millisecond || elapsed > 27500*time.Millisecond) {
+					t.Fatalf("elapsed=%v", elapsed)
+				}
+				for _, timeout := range client.runtimeTimeouts {
+					if timeout <= 0 || timeout > 5000 {
+						t.Fatalf("JS timeout=%v", timeout)
+					}
+				}
+			})
+		})
 	}
 }
 

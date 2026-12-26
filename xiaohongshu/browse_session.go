@@ -17,6 +17,7 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 	"github.com/sirupsen/logrus"
+	"github.com/xpzouying/xiaohongshu-mcp/configs"
 	xerrors "github.com/xpzouying/xiaohongshu-mcp/errors"
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
@@ -1304,6 +1305,7 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 			}
 			s.invalidateFeedCursor()
 			opener = NewNoteOpenActionWithState(page.Context(opCtx), s.state)
+			opener.slowCardRecovery = configs.LowResourceProfile()
 			var trace detailWaitTrace
 			openCtx := context.WithValue(opCtx, detailWaitTraceKey{}, &trace)
 			if err := opener.OpenFromCards(openCtx, counter, feed.ID, feed.XsecToken); err != nil {

@@ -390,10 +390,21 @@ func probeCurrentFeedDetail(ctx context.Context, page *hrod.Page, feedID string)
 		start = time.Now()
 		sample.CallLeftUS = end.Sub(start).Microseconds()
 	}
-	result, err := newRuntimeEvaluate(ctx, expression).Call(page.Rod.Context(ctx))
+	request := newRuntimeEvaluate(ctx, expression)
+	if sample != nil && sample.slow {
+		if request.Timeout <= 0 {
+			return currentFeedDetailProbe{}, context.DeadlineExceeded
+		}
+		request.Timeout = min(request.Timeout, 5000)
+	}
+	result, err := request.Call(page.Rod.Context(ctx))
 	if sample != nil {
 		sample.CallUS = time.Since(start).Microseconds()
 		ctxErr := ctx.Err()
+		end, ok := ctx.Deadline()
+		sample.localDeadline = ok && start.Before(end) && !time.Now().Before(end) &&
+			err == context.DeadlineExceeded && ctxErr == context.DeadlineExceeded &&
+			(result == nil || result.Result == nil && result.ExceptionDetails == nil)
 		sample.RawType = fmt.Sprintf("%T", err)
 		sample.Exception = result != nil && result.ExceptionDetails != nil
 		switch ctxErr {
