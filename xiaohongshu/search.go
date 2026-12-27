@@ -135,6 +135,7 @@ type pendingFilter struct {
 
 var (
 	errFilterMisdirectedNavigation = errors.New("filter_misdirected_navigation")
+	errSnapshotDeadline            = errors.New("AI snapshot deadline")
 )
 
 // filterGroups 筛选选项分组定义，按标签组织
@@ -256,19 +257,14 @@ func searchDeadlineStage(stage string, err error) error {
 }
 
 func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...FilterOption) (SearchPageResult, error) {
-	return s.search(ctx, keyword, false, filters...)
+	return s.search(ctx, keyword, false, &searchAIBlock{}, filters...)
 }
 
-func (s *SearchAction) searchWithTimeoutStages(ctx context.Context, keyword string, filters ...FilterOption) (SearchPageResult, error) {
-	return s.search(ctx, keyword, true, filters...)
-}
-
-func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, filters ...FilterOption) (SearchPageResult, error) {
+func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, block *searchAIBlock, filters ...FilterOption) (SearchPageResult, error) {
 	started := time.Now()
 	if err := validateSearchFilterRequest(filters); err != nil {
 		return SearchPageResult{}, err
 	}
-	preSearchCounter := &evalTimeoutCounter{}
 	var previousAIState *aiStateProbe
 	pageBeforeSearch := s.page.Context(ctx)
 	timing := searchTiming(ctx)
@@ -282,15 +278,21 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 		return SearchPageResult{}, err
 	}
 	if !currentSearch {
-		previousAIState = &aiStateProbe{}
 		phase = timing.start()
-		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, preSearchCounter, "", -1)
+		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, nil, "", -1)
 		timing.elapsed("ai_snapshot_ms", phase)
-		if terminalFeedCollectionError(err) {
-			return SearchPageResult{}, err
+		if ctx.Err() != nil && !isFatalWaitError(err) {
+			return SearchPageResult{}, ctx.Err()
 		}
-		if err == nil {
+		if errors.Unwrap(err) == errSnapshotDeadline {
+			*block = searchAIBlock{disabled: true}
+		} else if err != nil {
+			return SearchPageResult{}, err
+		} else {
 			previousAIState = &probe
+			if id := probe.identity(); id != "" || block.disabled || block.identity != "" {
+				*block = searchAIBlock{disabled: true, identity: id}
+			}
 		}
 	}
 
@@ -301,6 +303,10 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	}
 
 	result := SearchPageResult{Feeds: feeds}
+	if block.disabled && (previousAIState == nil || block.identity == "") {
+		return result, nil
+	}
+	ctx = context.WithValue(ctx, searchAIKey{}, block)
 	postSearchCounter := &evalTimeoutCounter{}
 	aiChat, err := readAIResponseFromState(ctx, page, postSearchCounter, previousAIState)
 	if err != nil {
@@ -1076,9 +1082,19 @@ type aiStateProbe struct {
 	DomAIText          string          `json:"dom_ai_text"`
 	// 页面真正在用的 AI 会话（实测 search_result_ai）：答案与完成标志都在这里。
 	ConversationActive   bool   `json:"conversation_active"`
+	ConversationIdentity string `json:"conversation_identity"`
 	ConversationText     string `json:"conversation_text"`
 	ConversationComplete bool   `json:"conversation_complete"`
 	ConversationFinished bool   `json:"conversation_finished"`
+}
+
+func (p aiStateProbe) identity() string {
+	for i, raw := range []json.RawMessage{p.SearchRoundID, p.UserMessageID} {
+		if id, ok := decodeAIStateValue(raw).(string); ok && strings.TrimSpace(id) != "" {
+			return []string{"r", "m"}[i] + strings.TrimSpace(id)
+		}
+	}
+	return ""
 }
 
 func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousState *aiStateProbe) (*AIChatReply, error) {
@@ -1207,7 +1223,11 @@ func probeAIResponseStateForSearch(ctx context.Context, page *hrod.Page, counter
 }
 
 func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int, preSearch bool) (aiStateProbe, error) {
-	result, err := evalJS(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit, preSearch) => {
+	evaluate := evalJS
+	if preSearch {
+		evaluate = evalSnapshot
+	}
+	result, err := evaluate(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit, preSearch) => {
 		const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 		const isObject = (value) => value !== null && typeof value === "object";
 
@@ -1340,8 +1360,10 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			}
 			const round = unwrapRef(rounds[rounds.length - 1]);
 			const ai = unwrapRef(round?.aiMessage);
+			const rid = unwrapRef(round?.roundId ?? round?.id);
 			const text = typeof ai?.text === "string" ? ai.text : "";
 			return {
+				identity: rid ? "r" + rid : "m" + (unwrapRef(round?.userMessageId) || ""),
 				active: true,
 				text: text.slice(0, textLimit),
 				complete: Boolean(round?.isComplete),
@@ -1351,6 +1373,7 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 
 		return JSON.stringify({
 			conversation_active: conversation.active,
+			conversation_identity: conversation.identity,
 			conversation_text: conversation.text,
 			conversation_complete: conversation.complete,
 			conversation_finished: conversation.finished,
@@ -1374,6 +1397,10 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 	var probe aiStateProbe
 	if err := json.Unmarshal([]byte(result.Value.Str()), &probe); err != nil {
 		return aiStateProbe{}, fmt.Errorf("解析搜索页 AI 状态失败: %w", err)
+	}
+	if block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock); block != nil && block.identity != "" &&
+		(!block.accept(probe.identity()) || !probe.ConversationActive || probe.ConversationIdentity != block.identity) {
+		return aiStateProbe{}, nil
 	}
 	return probe, nil
 }

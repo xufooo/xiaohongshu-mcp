@@ -48,7 +48,20 @@ func withEvalDeadline(ctx context.Context) (context.Context, context.CancelFunc)
 func evalJSDirect(ctx context.Context, page *hrod.Page, fn string, args ...interface{}) (*proto.RuntimeRemoteObject, error) {
 	ctx, cancel := withEvalDeadline(ctx)
 	defer cancel()
+	return evalJSBounded(ctx, page, false, fn, args...)
+}
 
+func evalSnapshot(ctx context.Context, _ *evalTimeoutCounter, page *hrod.Page, fn string, args ...interface{}) (*proto.RuntimeRemoteObject, error) {
+	eval, cancel := context.WithTimeoutCause(ctx, 5*time.Second, errSnapshotDeadline)
+	defer cancel()
+	result, err := evalJSBounded(eval, page, true, fn, args...)
+	if err == context.DeadlineExceeded && context.Cause(eval) == errSnapshotDeadline {
+		return nil, errSnapshotDeadline
+	}
+	return result, err
+}
+
+func evalJSBounded(ctx context.Context, page *hrod.Page, raw bool, fn string, args ...interface{}) (*proto.RuntimeRemoteObject, error) {
 	encoded := make([]string, len(args))
 	for i, arg := range args {
 		value, err := json.Marshal(arg)
@@ -60,7 +73,7 @@ func evalJSDirect(ctx context.Context, page *hrod.Page, fn string, args ...inter
 	expression := fmt.Sprintf("(%s)(%s)", fn, strings.Join(encoded, ", "))
 	result, err := newRuntimeEvaluate(ctx, expression).Call(page.Rod.Context(ctx))
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := ctx.Err(); !raw && ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, err

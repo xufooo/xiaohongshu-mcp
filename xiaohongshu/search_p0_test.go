@@ -169,8 +169,11 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			c.inputEvents = append(c.inputEvents, "probe")
 			return []byte(`{"result":{"type":"object","value":{"found":true,"target":{"left":10,"top":20,"right":110,"bottom":60},"visible":{"left":0,"top":0,"right":800,"bottom":600},"centerHit":true` + c.inputProbe + `}}}`), c.probeErr
 		}
-		if c.endSignalErr != nil && strings.Contains(request.FunctionDeclaration, ".end-container, .no-more") {
-			return nil, c.endSignalErr
+		if strings.Contains(request.FunctionDeclaration, ".end-container, .no-more") {
+			if c.endSignalErr != nil {
+				return nil, c.endSignalErr
+			}
+			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
 		}
 		switch {
 		case c.feedBatch && strings.Contains(request.FunctionDeclaration, "window.__INITIAL_STATE__.feed"):
@@ -422,16 +425,65 @@ func TestRepeatedOmittedFilterSearchDoesNotClickOrWaitForRefresh(t *testing.T) {
 }
 
 func TestSearchPreflightPreservesTerminalAIProbeError(t *testing.T) {
-	for _, failure := range []error{context.Canceled, context.DeadlineExceeded, ErrFatalRendererError} {
+	for _, failure := range []error{context.Canceled, context.DeadlineExceeded, ErrFatalRendererError,
+		fatalWait(context.DeadlineExceeded), fatalWait(errors.New("risk")), ErrDetailIdentityConflict,
+		errors.Join(context.DeadlineExceeded, ErrDetailIdentityConflict)} {
 		client := &searchP0CDPClient{searchRoute: true}
 		rawPage, _ := newSearchP0Element(t, client)
 		page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
 		// Arm only the AI probe after the Rod window/filter setup has succeeded.
 		client.aiProbeErr = failure
 		result, err := NewSearchAction(page).Search(context.Background(), "different")
-		if !errors.Is(err, failure) || result.Feeds != nil || len(client.mouseEvents) != 0 || client.aiProbes != 1 ||
+		if !errors.Is(err, failure) || result.Feeds != nil || client.collections != 0 || len(client.mouseEvents) != 0 || client.aiProbes != 1 ||
 			len(client.aiProbeExpressions) != 1 || !strings.HasSuffix(client.aiProbeExpressions[0], ", true)") {
 			t.Fatalf("terminal preflight error continued search: result=%v err=%v probes=%d", result, err, client.aiProbes)
+		}
+	}
+}
+
+func aiProbeResult(id, conversation, text string, active bool, length int) ([]byte, error) {
+	p := map[string]any{}
+	if id != "" {
+		key := map[byte]string{'r': "search_round_id", 'm': "user_message_id"}[id[0]]
+		p[key], p["active"], p["dom_ai_text_length"] = id[1:], active, length
+	}
+	if text != "" {
+		p["conversation_active"], p["conversation_complete"], p["conversation_finished"] = true, true, true
+		p["conversation_identity"], p["conversation_text"] = conversation, text
+	}
+	value, err := json.Marshal(p)
+	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
+}
+
+func (c *searchP0CDPClient) expireSnapshot(eval context.Context, n int) ([]byte, error) {
+	c.searchKeyword = "new"
+	<-eval.Done()
+	return nil, eval.Err()
+}
+
+func TestSearchSnapshotDeadlinePreservesFailure(t *testing.T) {
+	for _, fatal := range []bool{false, true} {
+		client := &searchP0CDPClient{searchRoute: true}
+		raw, _ := newSearchP0Element(t, client)
+		page := &hrod.Page{Rod: raw, Keyboard: raw.Keyboard}
+		want := errors.New("navigation stopped")
+		if fatal {
+			want = fatalWait(errors.Join(context.DeadlineExceeded, ErrFatalRendererError))
+		} else {
+			client.navigateErr = want
+		}
+		client.aiProbeHook = func(eval context.Context, n int) ([]byte, error) {
+			<-eval.Done()
+			if fatal {
+				return nil, want
+			}
+			return nil, eval.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		result, err := NewSearchAction(page).Search(ctx, "different")
+		cancel()
+		if !errors.Is(err, want) || client.aiProbes != 1 || client.collections != 0 || result.Feeds != nil {
+			t.Fatalf("fatal=%t result=%v err=%v probes=%d", fatal, result, err, client.aiProbes)
 		}
 	}
 }

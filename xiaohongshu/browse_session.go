@@ -287,6 +287,7 @@ type BrowseSession struct {
 	scrollY    int
 	// searchKeyword 是最近一次搜索的关键词，用于给 AI 总结标注来源。
 	searchKeyword     string
+	aiBlock           searchAIBlock
 	seenNotes         map[string]bool
 	results           map[string]Feed
 	nextResultIndex   int
@@ -1009,6 +1010,20 @@ func (s *BrowseSession) ListFeeds(ctx context.Context) ([]Feed, error) {
 	return feeds, err
 }
 
+type searchAIBlock struct {
+	disabled bool
+	identity string
+}
+
+type searchAIKey struct{}
+
+func (b *searchAIBlock) accept(id string) bool {
+	if b.disabled && b.identity != "" && id != "" && id[0] == b.identity[0] && id != b.identity {
+		b.identity, b.disabled = id, false
+	}
+	return !b.disabled && id == b.identity
+}
+
 // SearchBatch 在 session 浏览器中分页搜索。
 // cursor 为空时执行真实 UI 搜索和筛选；非空时从当前页继续滚动。
 func (s *BrowseSession) SearchBatch(ctx context.Context, keyword string, filters []FilterOption, cursor *FeedCursor, maxItems int) ([]Feed, *FeedCursor, bool, error) {
@@ -1071,6 +1086,8 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 
 	s.mu.Lock()
 	page := s.page
+	block := s.aiBlock
+	block.disabled = block.disabled || (block.identity != "" && keyword != s.searchKeyword)
 	s.mu.Unlock()
 
 	if page == nil {
@@ -1090,6 +1107,9 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if block.disabled {
+				s.aiBlock = block
+			}
 			if s.searchKeyword != "" && s.searchKeyword != keyword {
 				s.results = nil
 				s.nextResultIndex = 0
@@ -1100,7 +1120,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		action := NewSearchAction(page.Context(opCtx))
 		var allFeeds []Feed
 		if includeAI {
-			searchResult, searchErr := action.searchWithTimeoutStages(opCtx, keyword, filters...)
+			searchResult, searchErr := action.search(opCtx, keyword, true, &block, filters...)
 			if searchErr != nil {
 				return SearchPageResult{}, nil, false, searchErr
 			}
@@ -1150,6 +1170,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		s.results, s.nextResultIndex = replaceSessionResults(feeds)
 		s.resetNotificationSurfaceLocked()
 		s.searchKeyword = keyword
+		s.aiBlock = block
 		s.recordTimelineLocked("search", keyword, "ok", time.Now(), fmt.Sprintf("results=%d", len(feeds)))
 		s.mu.Unlock()
 		result.Feeds = feeds
@@ -3277,12 +3298,16 @@ func (s *BrowseSession) AISummary(ctx context.Context) (*AISummaryResponse, erro
 	s.mu.Lock()
 	page := s.page
 	keyword := s.searchKeyword
+	block := s.aiBlock
 	s.mu.Unlock()
+	if keyword == "" || block.disabled {
+		return nil, fmt.Errorf("当前搜索没有可确认来源的 AI 总结")
+	}
 	if page == nil {
 		return nil, fmt.Errorf("browse session 页面不存在: %s", s.id)
 	}
 
-	reply, err := readAISummaryFromState(opCtx, page)
+	reply, err := readAISummaryFromState(context.WithValue(opCtx, searchAIKey{}, &block), page)
 	if err != nil {
 		return nil, err
 	}
@@ -3363,7 +3388,7 @@ func (s *BrowseSession) guidanceLocked(query guidanceQuery, results []BrowseSess
 	}
 
 	available := []string{"get_page_state", "search_feeds", "list_feeds", "get_unread_count", "list_notifications", "close_page"}
-	if s.searchKeyword != "" {
+	if s.searchKeyword != "" && !s.aiBlock.disabled {
 		// 搜索过才可能出现 AI 总结（问点点），此时才把读取工具挂上。
 		available = append(available, "get_ai_summary")
 	}
