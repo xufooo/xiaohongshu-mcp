@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -800,6 +801,22 @@ func TestFullAIProbeRetainsSummaryPayload(t *testing.T) {
 			t.Fatalf("完整读取探针缺少 %q", field)
 		}
 	}
+}
+
+func TestFirstSearchInputTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, _ := newSearchP0Element(t, &searchP0CDPClient{})
+		ctx, timing, _ := WithFirstSearchTiming(context.Background())
+		page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+		_, err := waitForSearchInput(ctx, page, &evalTimeoutCounter{}, 450*time.Millisecond, SelectorSearchInput, timing)
+		f := timing.fields
+		if err == nil || f["input_probes"] != 2 || f["input_js_ms"] != int64(0) || f["input_sleep_ms"] != int64(600) || f["input_overrun_ms"] != int64(150) {
+			t.Fatalf("input wait: %v %v", f, err)
+		}
+		if f["input_has_ms"] != nil || f["input_fallbacks"] != 0 || f["input_fallback_ms"] != nil {
+			t.Fatalf("unexpected handle lookup: %v", f)
+		}
+	})
 }
 
 func TestFirstSearchWaitTiming(t *testing.T) {

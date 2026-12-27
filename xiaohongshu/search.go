@@ -399,7 +399,7 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 
 	// 等搜索框出现，不使用WaitLoad因为小红书是SPA。
 	stage.enter("input_wait_ms")
-	input, err := waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector)
+	input, err := waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector, timing)
 	if err != nil {
 		return fmt.Errorf("未找到搜索框: %w", err)
 	}
@@ -411,7 +411,7 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 			if err := page.SleepRandom(200*time.Millisecond, 300*time.Millisecond); err != nil {
 				return fmt.Errorf("点击搜索框失败: %w", err)
 			}
-			input, err = waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector)
+			input, err = waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector, nil)
 			if err == nil {
 				err = input.Click(proto.InputMouseButtonLeft, 1)
 			}
@@ -441,7 +441,7 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 		return fmt.Errorf("确认搜索关键词失败: %w", err)
 	}
 	stage.enter("reacquire_ms")
-	input, err = waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector)
+	input, err = waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector, nil)
 	if err != nil {
 		return fmt.Errorf("重新获取搜索框失败: %w", err)
 	}
@@ -917,12 +917,30 @@ type searchInputProbe struct {
 	SelectedSelector   string `json:"selectedSelector"`
 }
 
-func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, timeout time.Duration, searchSelector string) (*hrod.Element, error) {
+func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, timeout time.Duration, searchSelector string, timing *SearchTiming) (*hrod.Element, error) {
 	started := time.Now()
 	probes := 0
 	defer func() { observeWaitWithProbes("search_input", time.Since(started), probes) }()
 
 	deadline := time.Now().Add(timeout)
+	var totals map[string]time.Duration
+	fallbacks := 0
+	if timing != nil {
+		totals = make(map[string]time.Duration, 4)
+		defer func() {
+			timing.fields["input_overrun_ms"] = max(int64(0), time.Since(deadline).Milliseconds())
+			timing.fields["input_probes"] = probes
+			timing.fields["input_fallbacks"] = fallbacks
+			for key, elapsed := range totals {
+				timing.fields[key] = elapsed.Milliseconds()
+			}
+		}()
+	}
+	record := func(key string, start time.Time) {
+		if timing != nil {
+			totals[key] += timing.now().Sub(start)
+		}
+	}
 	var last searchInputProbe
 	var lastErr error
 
@@ -932,7 +950,9 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 		}
 
 		probes++
+		start := timing.start()
 		probe, err := probeSearchInput(ctx, page, counter, searchSelector, SelectorSearchInput)
+		record("input_js_ms", start)
 		if err != nil {
 			if IsFatalRendererError(err) {
 				return nil, err
@@ -945,10 +965,15 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 				if selector == "" {
 					selector = SelectorSelectedSearchInput
 				}
+				start = timing.start()
 				found, input, err := page.Has(selector)
+				record("input_has_ms", start)
 				if (err != nil || !found) && selector != SelectorSelectedSearchInput {
 					// 稳定 ID 未命中时回退临时标记（SPA 重挂载窗口）。
+					fallbacks++
+					start = timing.start()
 					found, input, err = page.Has(SelectorSelectedSearchInput)
+					record("input_fallback_ms", start)
 				}
 				if err == nil && found {
 					return input, nil
@@ -959,7 +984,10 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 			}
 		}
 
-		if err := page.Sleep(300 * time.Millisecond); err != nil {
+		start = timing.start()
+		err = page.Sleep(300 * time.Millisecond)
+		record("input_sleep_ms", start)
+		if err != nil {
 			return nil, err
 		}
 	}
