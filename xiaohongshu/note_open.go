@@ -185,6 +185,9 @@ const (
 )
 
 func waitFeedDetailVisible(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) error {
+	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil {
+		trace.parent, trace.page = ctx, page.Rod.GetContext()
+	}
 	return waitFeedDetailVisibleWith(ctx, feedID, page.Err,
 		func(probeCtx context.Context) (currentFeedDetailProbe, error) {
 			return probeCurrentFeedDetailWithCounter(probeCtx, counter, page, feedID)
@@ -199,12 +202,28 @@ type detailProbeTraceKey struct{}
 type detailWaitTrace struct {
 	Primary  []detailProbeTrace `json:"primary"`
 	Recovery []detailProbeTrace `json:"recovery"`
+	PrimaryExitReason  string `json:"primary_exit_reason"`
+	RecoveryExitReason string `json:"recovery_exit_reason,omitempty"`
+	parent, page context.Context
 	slow     bool
+}
+
+func detailLeftUS(ctx context.Context, now time.Time) *int64 {
+	if ctx != nil {
+		if end, ok := ctx.Deadline(); ok {
+			left := end.Sub(now).Microseconds()
+			return &left
+		}
+	}
+	return nil
 }
 
 type detailProbeTrace struct {
 	Probe      int
 	WaitLeftUS int64
+	PageLeftUS   *int64
+	ParentLeftUS *int64
+	StrictMatched *bool
 	EvalUS     int64
 	CounterUS  int64
 	CallLeftUS int64
@@ -294,9 +313,13 @@ func waitFeedDetailVisibleWithMatcherPhase(
 	defer cancel()
 	var samples *[]detailProbeTrace
 	slow := false
-	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil {
+	exit := "probe_error"
+	trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace)
+	if trace != nil {
+		reason := &trace.PrimaryExitReason
 		samples = &trace.Primary
 		if phase == "recovery" {
+			reason = &trace.RecoveryExitReason
 			samples = &trace.Recovery
 			slow = trace.slow
 			if slow {
@@ -304,6 +327,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			}
 		}
 		*samples = []detailProbeTrace{}
+		defer func() { *reason = exit }()
 	}
 	var last *currentFeedDetailProbe
 	validSamples := 0
@@ -319,7 +343,21 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		first := (*samples)[0]
 		return !first.fullBudget || !first.localDeadline || !first.firstTimeout
 	}
+	contextExit := func(source string, err error) string {
+		if errors.Is(err, context.Canceled) {
+			return source + "_canceled"
+		}
+		return source + "_deadline"
+	}
 	waitContextError := func(ctxErr, probeErr error) error {
+		exit = "wait_deadline"
+		if phase == "primary" {
+			exit = contextExit("parent", ctxErr)
+		} else if trace != nil && trace.parent != nil && trace.parent.Err() != nil {
+			exit = contextExit("parent", trace.parent.Err())
+		} else if slow && trace.page != nil && trace.page.Err() != nil {
+			exit = contextExit("page", trace.page.Err())
+		}
 		if probeErr != nil && IsFatalRendererError(probeErr) {
 			return errors.Join(ctxErr, probeErr)
 		}
@@ -344,15 +382,18 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			return waitContextError(err, nil)
 		}
 		if err := pageErr(); err != nil {
+			exit = contextExit("page", err)
 			return err
 		}
 		probes++
 		probeCtx := waitCtx
 		if samples != nil {
 			end, _ := waitCtx.Deadline()
+			now := time.Now()
 			*samples = append(*samples, detailProbeTrace{
 				slow: slow,
-				Probe: probes, WaitLeftUS: time.Until(end).Microseconds(),
+				Probe: probes, WaitLeftUS: end.Sub(now).Microseconds(),
+				PageLeftUS: detailLeftUS(trace.page, now), ParentLeftUS: detailLeftUS(trace.parent, now),
 				EvalUS: -1, CounterUS: -1, CallUS: -1, CallLeftUS: -1,
 			})
 			probeCtx = context.WithValue(waitCtx, detailProbeTraceKey{}, &(*samples)[probes-1])
@@ -366,6 +407,7 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		}
 		if slow && err == nil {
 			if pageFailure := pageErr(); pageFailure != nil {
+				exit = contextExit("page", pageFailure)
 				return pageFailure
 			}
 		}
@@ -382,9 +424,14 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			last = &probeResult
 			validSamples++
 			lastErr = nil
+			if samples != nil {
+				hit := strictFeedDetailMatched(probeResult, feedID)
+				(*samples)[probes-1].StrictMatched = &hit
+			}
 			if matched(probeResult, feedID) {
 				matchedSamples++
 				if matchedSamples >= 2 {
+					exit = "matched"
 					return nil
 				}
 			} else {
@@ -401,8 +448,13 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			if errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(deadline) {
 				break
 			}
+			exit = "sleep_error"
 			return err
 		}
+	}
+	exit = "wait_deadline"
+	if time.Now().Before(deadline) {
+		exit = "stop_unmatched"
 	}
 	if lastErr != nil {
 		return newDetailVisibilityWaitError(phase, "transient_error", lastErr, probes, validSamples, last)

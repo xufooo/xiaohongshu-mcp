@@ -3594,6 +3594,40 @@ func TestGuidanceNeverRecommendsTheToolJustCalled(t *testing.T) {
 	}
 }
 
+func TestCardWaitPageDeadlineAfterRecoveryProbe(t *testing.T) {
+	match := runtimeFeedDetailResponse(t, "", true, 1, 1)
+	client := &currentPageURLCDPClient{
+		runtimeResponses: [][]byte{nil, nil, match, nil, runtimeFeedDetailResponse(t, "", true, 2, 1)},
+		runtimeDelays:    []time.Duration{6 * time.Second, 6 * time.Second, 2800 * time.Millisecond, 2190 * time.Millisecond, 2190 * time.Millisecond},
+	}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		var trace detailWaitTrace
+		ctx := context.WithValue(context.Background(), detailWaitTraceKey{}, &trace)
+		page := session.page.Context(ctx).Timeout(17300 * time.Millisecond)
+		a := NewNoteOpenActionWithState(page, nil)
+		a.slowCardRecovery = true
+		counter := &evalTimeoutCounter{}
+		clicks := 0
+		_, err := clickAndWaitWithRecovery(
+			func() error { clicks++; return nil },
+			func() error { return waitFeedDetailVisible(ctx, page, counter, "feed-1") },
+			func(err error) bool { return a.recoverOpenAttempt(ctx, page, counter, "feed-1", err) },
+		)
+		var primary *DetailVisibilityError
+		if clicks != 1 || !errors.As(err, &primary) || primary.phase != "primary" || primary.validSamples != 1 ||
+			a.recoveryProbeErr != context.DeadlineExceeded || len(trace.Primary) != 4 || len(trace.Recovery) != 1 {
+			t.Fatalf("clicks=%d err=%v recovery=%v trace=%+v", clicks, err, a.recoveryProbeErr, trace)
+		}
+		p3, p4, r1 := trace.Primary[2], trace.Primary[3], trace.Recovery[0]
+		if p3.StrictMatched == nil || !*p3.StrictMatched || p4.StrictMatched != nil || r1.StrictMatched == nil || *r1.StrictMatched ||
+			p4.PageLeftUS == nil || *p4.PageLeftUS != p4.WaitLeftUS+2300000 || r1.PageLeftUS == nil || *r1.PageLeftUS != 2300000 ||
+			p4.ParentLeftUS != nil || r1.ParentLeftUS != nil || trace.PrimaryExitReason != "wait_deadline" || trace.RecoveryExitReason != "page_deadline" {
+			t.Fatalf("trace=%+v", trace)
+		}
+	})
+}
+
 func TestSlowCardRecovery(t *testing.T) {
 	const second = time.Second
 	for _, tc := range []struct {
