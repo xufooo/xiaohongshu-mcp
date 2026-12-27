@@ -2082,7 +2082,15 @@ func (s *BrowseSession) Back(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { s.finishOperation(err) }()
+	haveSnapshot := false
+	defer func() {
+		if haveSnapshot {
+			s.endOperationWithSnapshot(err, true)
+			s.releaseOperation()
+			return
+		}
+		s.finishOperation(err)
+	}()
 
 	s.mu.Lock()
 	page := s.page
@@ -2132,6 +2140,7 @@ func (s *BrowseSession) Back(ctx context.Context) (err error) {
 	s.resetNotificationSurfaceLocked()
 	s.recordTimelineLocked("back", feedID, "ok", time.Now(), "history.back()")
 	s.mu.Unlock()
+	haveSnapshot = probe.URL != "" && len(probe.URL) < 300
 	return nil
 }
 

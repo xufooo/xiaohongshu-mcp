@@ -1153,6 +1153,110 @@ func TestPollOpenedNoteSnapshotAttemptReceivesBudget(t *testing.T) {
 	}
 }
 
+func TestBackSnapshot(t *testing.T) {
+	const search = "https://www.xiaohongshu.com/search_result?keyword=a"
+	const home = "https://www.xiaohongshu.com/explore"
+	for _, tc := range []struct {
+		name, url, wantErr string
+		evals, refreshes   int
+	}{
+		{"detail", search, "", 3, 0},
+		{"non-detail", home, "", 3, 0},
+		{"empty", "", "", 3, 1},
+		{"truncated", search + strings.Repeat("a", 300-len(search)), "", 3, 1},
+		{"missing", search, "页面状态不一致", 1, 1},
+		{"action", search, "history.back 失败", 2, 1},
+		{"risk", search, "返回页出现风险信号: risk", 3, 1},
+		{"cancel", search, "context canceled", 2, 0},
+		{"fatal", search, "读取后退前 URL", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visible, risk := 1, ""
+			if tc.name == "missing" || tc.name == "non-detail" {
+				visible = 0
+			}
+			if tc.name == "risk" {
+				risk = "risk"
+			}
+			client := &currentPageURLCDPClient{
+				response: []byte(`{"targetInfo":{"url":"` + search + `"}}`),
+				runtimeResponses: [][]byte{
+					runtimeEvaluateStringResponse(t, fmt.Sprintf(`{"visible_detail_count":%d}`, visible)),
+					[]byte(`{"result":{"type":"undefined"}}`),
+					runtimeEvaluateStringResponse(t, fmt.Sprintf(`{"url":%q,"scroll_y":42,"search_feed_count":1,"home_feed_count":1,"risk_text":%q}`, tc.url, risk)),
+				},
+			}
+			page := newCurrentPageURLSession(t, client).page
+			manager := NewBrowseSessionManager(time.Minute)
+			t.Cleanup(manager.CloseAll)
+			closes, refreshes := 0, 0
+			s := manager.Create(nil, nil, func(*hrod.Page) { closes++ })
+			s.page = page
+			if tc.name != "non-detail" {
+				s.opened, s.read, s.commentsComplete = true, true, true
+				s.currentFeedID, s.currentXsecToken, s.sourceURL = "note", "token", search
+			}
+			s.evalJS = func(context.Context, *hrod.Page, string) (*proto.RuntimeRemoteObject, error) {
+				refreshes++
+				return &proto.RuntimeRemoteObject{Value: gson.New(`{"url":"` + search + `full","scroll_y":99}`)}, nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			switch tc.name {
+			case "action":
+				client.runtimeResponses[1] = []byte(`{`)
+			case "fatal":
+				client.err = ErrFatalRendererError
+			case "cancel":
+				client.runtimeBlockUntilDone = []bool{false, true}
+				client.runtimeStarted = make(chan struct{}, 1)
+				go func() {
+					select {
+					case <-client.runtimeStarted:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			expires, generation := s.expiresAt, s.feedGeneration
+			err := s.Back(ctx)
+			if len(s.opToken) != 1 || s.activeOp != nil || s.activeCancel != nil || s.opCtx != nil || closes != 0 || s.closed {
+				t.Fatal("unexpected operation or close state")
+			}
+			if len(client.methodHistory) != 1+tc.evals || client.methodHistory[0] != "Target.getTargetInfo" || client.runtimeCall != tc.evals || refreshes != tc.refreshes {
+				t.Fatalf("methods=%v refreshes=%d err=%v", client.methodHistory, refreshes, err)
+			}
+			for i, expr := range client.runtimeExpressions {
+				if strings.Contains(expr, "window.history.back()") != (i == 1) {
+					t.Fatalf("unexpected action at eval %d", i)
+				}
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !s.opened || s.currentFeedID != "note" || len(s.timeline) != 0 {
+					t.Fatalf("unexpected failure state: %v", err)
+				}
+				if tc.evals < 2 && s.feedGeneration != generation ||
+					tc.name == "cancel" && !errors.Is(err, context.Canceled) ||
+					tc.name == "fatal" && !IsFatalRendererError(err) ||
+					tc.name == "action" && errors.Unwrap(err) == nil {
+					t.Fatalf("cursor or error chain changed: %v", err)
+				}
+				return
+			}
+			url, y := tc.url, 42
+			if tc.refreshes != 0 {
+				url, y = search+"full", 99
+			}
+			if err != nil || s.currentURL != url || s.scrollY != y || !s.expiresAt.After(expires) || len(s.timeline) != 1 || s.timeline[0].Action != "back" {
+				t.Fatalf("url=%q scroll=%d timeline=%v err=%v", s.currentURL, s.scrollY, s.timeline, err)
+			}
+			if s.opened || s.read || s.commentsComplete || s.currentFeedID != "" || s.currentXsecToken != "" || s.sourceURL != "" {
+				t.Fatal("detail state not cleared")
+			}
+		})
+	}
+}
+
 func TestHistoryTargetReadyDetailOverlay(t *testing.T) {
 	fromProbe := xhsReadyProbe{
 		URL:                "https://www.xiaohongshu.com/search_result?keyword=%E4%B8%89%E4%BA%9A",
