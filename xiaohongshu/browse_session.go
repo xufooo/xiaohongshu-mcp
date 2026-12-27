@@ -1555,7 +1555,18 @@ func preferOpenedNoteImages(ctx context.Context, page *hrod.Page, counter *evalT
 func readOpenedNoteStateImageList(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) ([]DetailImageInfo, error) {
 	imageCtx, cancel := context.WithTimeout(ctx, openedNoteStateImageWait)
 	defer cancel()
+	deadline, _ := imageCtx.Deadline()
+	pageCtx := page.Rod.GetContext()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := pageCtx.Err(); err != nil {
+			return nil, err
+		}
+		if imageCtx.Err() != nil || time.Until(deadline) <= 0 {
+			return nil, nil
+		}
 		detail, err := readFeedDetailStateOnce(imageCtx, page, counter, feedID)
 		if err == nil && len(detail.Note.ImageList) > 0 {
 			return detail.Note.ImageList, nil
@@ -1563,14 +1574,10 @@ func readOpenedNoteStateImageList(ctx context.Context, page *hrod.Page, counter 
 		if err != nil && IsFatalRendererError(err) {
 			return nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := imageCtx.Err(); err != nil {
-			return nil, nil
-		}
-		if err := page.Sleep(openedNoteStateImageInterval); err != nil {
-			return nil, err
+		select {
+		case <-imageCtx.Done():
+		case <-pageCtx.Done():
+		case <-time.After(min(openedNoteStateImageInterval, time.Until(deadline))):
 		}
 	}
 }

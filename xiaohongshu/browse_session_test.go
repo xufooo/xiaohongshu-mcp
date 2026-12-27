@@ -1722,6 +1722,55 @@ func TestFilterStubContentImages(t *testing.T) {
 	}
 }
 
+func TestOpenedNoteImagePolling(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		elapsed time.Duration
+		calls   int
+		image   string
+		err     error
+	}{
+		{"expiry", 2 * time.Second, 1, "dom", nil},
+		{"retry", 250 * time.Millisecond, 2, "state", nil},
+		{"parent", 100 * time.Millisecond, 1, "", context.Canceled},
+		{"page", 100 * time.Millisecond, 1, "", context.Canceled},
+		{"fatal", 0, 1, "", ErrFatalRendererError},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &currentPageURLCDPClient{}
+			page := newCurrentPageURLSession(t, client).page
+			client.response = runtimeEvaluateStringResponse(t, "")
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				pageCtx, stop := context.WithCancel(context.Background())
+				defer stop()
+				switch tt.name {
+				case "expiry":
+					client.runtimeDelays = []time.Duration{1900 * time.Millisecond}
+				case "retry":
+					client.runtimeResponses = [][]byte{client.response, runtimeEvaluateStringResponse(t, `{"note":{"imageList":[{"urlDefault":"state"}]}}`)}
+				case "parent":
+					time.AfterFunc(tt.elapsed, cancel)
+				case "page":
+					time.AfterFunc(tt.elapsed, stop)
+				case "fatal":
+					client.err = ErrFatalRendererError
+				}
+				dom := []DetailImageInfo{{Width: 800, Height: 600, URLDefault: "dom"}}
+				start := time.Now()
+				got, err := preferOpenedNoteImages(ctx, page.Context(pageCtx), &evalTimeoutCounter{}, "feed", dom)
+				if !errors.Is(err, tt.err) || len(client.runtimeExpressions) != tt.calls || time.Since(start) != tt.elapsed {
+					t.Fatalf("err=%v calls=%d elapsed=%v", err, len(client.runtimeExpressions), time.Since(start))
+				}
+				if err == nil && (len(got) != 1 || got[0].URLDefault != tt.image) {
+					t.Fatalf("images=%+v, want %s", got, tt.image)
+				}
+			})
+		})
+	}
+}
+
 func TestMergePreferredImageLists(t *testing.T) {
 	state := []DetailImageInfo{{Width: 400, Height: 300, URLDefault: "https://example.com/state.jpg"}}
 	domStub := []DetailImageInfo{{Width: 48, Height: 48, URLDefault: "https://example.com/logo.jpg"}}
