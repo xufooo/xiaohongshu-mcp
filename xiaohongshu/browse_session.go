@@ -1325,7 +1325,7 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 				return fail(fmt.Errorf("读取当前页面 URL: %w", err))
 			}
 			s.invalidateFeedCursor()
-			opener = NewNoteOpenActionWithState(page.Context(opCtx), s.state)
+			opener = NewNoteOpenActionWithState(page, s.state)
 			opener.slowCardRecovery = configs.LowResourceProfile()
 			var trace detailWaitTrace
 			openCtx := context.WithValue(opCtx, detailWaitTraceKey{}, &trace)

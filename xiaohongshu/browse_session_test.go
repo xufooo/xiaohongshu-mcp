@@ -3609,7 +3609,7 @@ func TestCardWaitPageDeadlineAfterRecoveryProbe(t *testing.T) {
 		a.slowCardRecovery = true
 		counter := &evalTimeoutCounter{}
 		clicks := 0
-		_, err := clickAndWaitWithRecovery(
+		_, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return nil },
 			func() error { return waitFeedDetailVisible(ctx, page, counter, "feed-1") },
 			func(err error) bool { return a.recoverOpenAttempt(ctx, page, counter, "feed-1", err) },
@@ -3626,6 +3626,170 @@ func TestCardWaitPageDeadlineAfterRecoveryProbe(t *testing.T) {
 			t.Fatalf("trace=%+v", trace)
 		}
 	})
+}
+
+type cancelOnSecondMatch struct {
+	context.Context
+	trace  *detailWaitTrace
+	cancel context.CancelFunc
+}
+
+func (c cancelOnSecondMatch) Err() error {
+	if samples := c.trace.Primary; len(samples) == 2 && samples[1].StrictMatched != nil && *samples[1].StrictMatched {
+		c.cancel()
+	} else if recovery := c.trace.Recovery; len(recovery) == 1 && recovery[0].CounterUS >= 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestCardConfirmationClock(t *testing.T) {
+	const ms = time.Millisecond
+	for _, name := range []string{
+		"shared", "primary", "ordinary", "slow", "reserve", "ordinary blocked", "slow blocked",
+		"page deadline", "page cancel", "page sleep", "page recovery", "page second match",
+		"parent cancel", "parent primary", "parent ordinary", "parent deadline", "parent after probe",
+		"click timeout", "click error", "click canceled", "click deadline",
+	} {
+		t.Run(name, func(t *testing.T) {
+			match := runtimeFeedDetailResponse(t, "", true, 1, 1)
+			client := &currentPageURLCDPClient{
+				runtimeResponses: [][]byte{nil, nil, match, match, match},
+				runtimeDelays:    []time.Duration{6000 * ms, 6000 * ms, 500 * ms, 500 * ms, 500 * ms},
+			}
+			session := newCurrentPageURLSession(t, client)
+			synctest.Test(t, func(t *testing.T) {
+				var trace detailWaitTrace
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx = context.WithValue(ctx, detailWaitTraceKey{}, &trace)
+				pageCtx, closePage := context.WithCancel(t.Context())
+				defer closePage()
+				primary, recovery, exit := 4, 0, "matched"
+				var clickErr, wantErr error
+				var recoveryExit string
+				prepareTime := 53778 * ms
+				slow := false
+				switch name {
+				case "shared":
+					primary, exit = 2, "page_deadline"
+				case "ordinary blocked", "slow blocked":
+					prepareTime = 59999 * ms
+					for i := range client.runtimeDelays {
+						client.runtimeDelays[i] = 20 * time.Second
+					}
+					primary, recovery, exit = 3, 1, "wait_deadline"
+					if name == "ordinary blocked" {
+						var stop context.CancelFunc
+						ctx, stop = context.WithTimeout(ctx, 150*time.Second)
+						defer stop()
+					} else {
+						slow, recovery = true, 2
+					}
+				case "ordinary", "slow", "reserve", "parent cancel", "parent ordinary", "page recovery", "parent after probe":
+					slow = name == "slow" || name == "parent cancel" || name == "page recovery" || name == "parent after probe"
+					client.runtimeDelays[2] = 6000 * ms
+					if name == "reserve" {
+						var cancelParent context.CancelFunc
+						ctx, cancelParent = context.WithTimeout(ctx, 146*time.Second)
+						defer cancelParent()
+					}
+					if name == "ordinary" || name == "parent ordinary" {
+						client.runtimeResponses[0], client.runtimeDelays[0] = match, 4900*ms
+					}
+					if name == "slow" {
+						var cancelPage context.CancelFunc
+						pageCtx, cancelPage = context.WithTimeout(pageCtx, 80*time.Second)
+						defer cancelPage()
+					}
+					primary, recovery, exit = 3, 2, "wait_deadline"
+					if name == "parent cancel" || name == "parent ordinary" {
+						time.AfterFunc(69000*ms, cancel)
+						recovery, recoveryExit, wantErr = 1, "parent_canceled", context.Canceled
+					} else if name == "parent after probe" {
+						pageCtx = cancelOnSecondMatch{pageCtx, &trace, cancel}
+						recovery, recoveryExit, wantErr = 1, "parent_canceled", context.Canceled
+					} else if name == "page recovery" {
+						time.AfterFunc(69000*ms, closePage)
+						recovery, recoveryExit, wantErr = 1, "page_canceled", context.Canceled
+					}
+				case "parent primary":
+					time.AfterFunc(55000*ms, cancel)
+					primary, exit, wantErr = 1, "parent_canceled", context.Canceled
+				case "parent deadline":
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, 55*time.Second)
+					defer stop()
+					primary, exit, wantErr = 1, "parent_deadline", context.DeadlineExceeded
+				case "page sleep", "page second match":
+					client.runtimeResponses[0], client.runtimeResponses[1] = match, match
+					client.runtimeDelays[0], client.runtimeDelays[1] = 1100*ms, 500*ms
+					primary, exit, wantErr = 1, "page_canceled", context.Canceled
+					if name == "page sleep" {
+						time.AfterFunc(55000*ms, closePage)
+					} else {
+						pageCtx = cancelOnSecondMatch{pageCtx, &trace, closePage}
+						primary = 2
+					}
+				case "page deadline":
+					var cancelPage context.CancelFunc
+					pageCtx, cancelPage = context.WithTimeout(pageCtx, 55000*ms)
+					defer cancelPage()
+					primary, exit = 1, "page_deadline"
+				case "page cancel":
+					time.AfterFunc(55000*ms, closePage)
+					primary, exit = 1, "page_canceled"
+				case "click timeout", "click error", "click canceled", "click deadline":
+					primary, exit = 0, ""
+					switch name {
+					case "click error":
+						clickErr = errors.New("click failed")
+					case "click canceled":
+						clickErr = context.Canceled
+					case "click deadline":
+						clickErr = context.DeadlineExceeded
+					case "click timeout":
+						wantErr = context.DeadlineExceeded
+					}
+				}
+				a := NewNoteOpenActionWithState(session.page.Context(pageCtx), nil)
+				a.slowCardRecovery = name != "shared"
+				clicks := 0
+				start := time.Now()
+				err := a.openCard(ctx, &evalTimeoutCounter{}, "feed-1", func(scan context.Context, page *hrod.Page, _ *evalTimeoutCounter, _ string) (func() error, error) {
+					if a.slowCardRecovery && scan != page.Rod.GetContext() {
+						t.Fatal("scan bypassed click clock")
+					}
+					time.Sleep(prepareTime)
+					return func() error {
+						clicks++
+						if name == "click timeout" {
+							time.Sleep(6300 * ms)
+						}
+						return clickErr
+					}, nil
+				})
+				elapsed := time.Since(start)
+				ok := exit == "matched" || recovery == 2 && name != "slow blocked"
+				if clicks != 1 || (err == nil) != ok || len(trace.Primary) != primary || len(trace.Recovery) != recovery || trace.PrimaryExitReason != exit ||
+					wantErr != nil && !errors.Is(err, wantErr) || recovery > 0 && trace.Recovery[0].slow != slow ||
+					recoveryExit != "" && (trace.RecoveryExitReason != recoveryExit || name != "parent after probe" && elapsed != 69000*ms) || primary == 1 && elapsed != 55000*ms {
+					t.Fatalf("clicks=%d elapsed=%v err=%v trace=%+v", clicks, time.Since(start), err, trace)
+				}
+				if primary == 0 && (strings.Contains(err.Error(), "Click 返回错误") != (clickErr != nil) ||
+					clickErr != nil && !errors.Is(err, clickErr) || trace.RecoveryExitReason != "" || a.recoveryProbeErr != nil) {
+					t.Fatalf("click=%v err=%v trace=%+v", clickErr, err, trace)
+				}
+				if name == "ordinary blocked" && elapsed != prepareTime+18*time.Second ||
+					name == "slow blocked" && (elapsed <= prepareTime+18*time.Second || elapsed > prepareTime+30*time.Second) {
+					t.Fatalf("elapsed=%v trace=%+v", elapsed, trace)
+				}
+				if primary == 4 && (trace.Primary[0].PageLeftUS != nil || trace.Primary[0].ParentLeftUS != nil || time.Since(start) <= 60*time.Second) {
+					t.Fatalf("trace=%+v", trace)
+				}
+			})
+		})
+	}
 }
 
 func TestSlowCardRecovery(t *testing.T) {
@@ -3705,7 +3869,7 @@ func TestSlowCardRecovery(t *testing.T) {
 				counter := &evalTimeoutCounter{}
 				clicks := 0
 				start := time.Now()
-				cause, err := clickAndWaitWithRecovery(
+				cause, err := clickAndWaitWithRecovery(nil,
 					func() error { clicks++; return nil },
 					func() error { return waitFeedDetailVisible(ctx, page, counter, "feed-1") },
 					func(err error) bool {
@@ -3801,7 +3965,7 @@ func TestSingleMatchThenRecoveryDeadlineDoesNotConfirmOpen(t *testing.T) {
 		action := NewNoteOpenActionWithState(session.page, nil)
 		clicks, probes := 0, 0
 		matched := currentFeedDetailProbe{URLMatched: true, VisibleDetailCount: 1, VisibleMatchedDetailCount: 1, StateMatched: true, Reject: "none"}
-		recovered, err := clickAndWaitWithRecovery(
+		recovered, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return nil },
 			func() error {
 				return waitFeedDetailVisibleWith(ctx, "feed-1", session.page.Err, func(attempt context.Context) (currentFeedDetailProbe, error) {
@@ -3841,7 +4005,7 @@ func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
 	t.Run("click error never recovers", func(t *testing.T) {
 		clickErr := context.DeadlineExceeded
 		clicks, waits, recoveries := 0, 0, 0
-		recoveredFrom, err := clickAndWaitWithRecovery(
+		recoveredFrom, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return clickErr },
 			func() error { waits++; return nil },
 			func(err error) bool { recoveries++; return true },
@@ -3860,7 +4024,7 @@ func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
 	t.Run("detail wait failed", func(t *testing.T) {
 		waitErr := newDetailVisibilityError("unmatched", nil)
 		clicks, waits, recoveries := 0, 0, 0
-		recoveredFrom, err := clickAndWaitWithRecovery(
+		recoveredFrom, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return nil },
 			func() error { waits++; return waitErr },
 			func(err error) bool { recoveries++; return err == waitErr },
@@ -3876,7 +4040,7 @@ func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
 	t.Run("nil click with unconfirmed detail", func(t *testing.T) {
 		waitErr := errors.New("detail not confirmed")
 		clicks, waits, recoveries := 0, 0, 0
-		_, err := clickAndWaitWithRecovery(
+		_, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return nil },
 			func() error { waits++; return waitErr },
 			func(error) bool { recoveries++; return false },
@@ -3892,7 +4056,7 @@ func TestClickAndWaitWithRecoveryDoesNotRepeatClick(t *testing.T) {
 	t.Run("unrecoverable wait error", func(t *testing.T) {
 		waitErr := errors.New("wait rejected")
 		clicks, waits, recoveries := 0, 0, 0
-		recoveredFrom, err := clickAndWaitWithRecovery(
+		recoveredFrom, err := clickAndWaitWithRecovery(nil,
 			func() error { clicks++; return nil },
 			func() error { waits++; return waitErr },
 			func(error) bool { recoveries++; return false },

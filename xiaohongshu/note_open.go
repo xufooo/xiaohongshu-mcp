@@ -26,18 +26,19 @@ func NewNoteOpenActionWithState(page *hrod.Page, state *ActionStateStore) *NoteO
 }
 
 func (a *NoteOpenAction) OpenFromCards(ctx context.Context, counter *evalTimeoutCounter, feedID, xsecToken string) error {
-	a.recoveryErr = nil
-	a.recoveryProbeErr = nil
-	page := a.page.Context(ctx).Timeout(60 * time.Second)
+	return a.openCard(ctx, counter, feedID, prepareCardClick)
+}
+
+func prepareCardClick(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) (func() error, error) {
 	anchor, err := findFeedCardAnchor(ctx, page, counter, feedID)
 	if err != nil {
-		return fmt.Errorf("点击前查找目标卡片失败: %w", err)
+		return nil, fmt.Errorf("点击前查找目标卡片失败: %w", err)
 	}
 	if err := anchor.ScrollIntoView(); err != nil {
 		if strings.Contains(err.Error(), "scroll made no progress") {
 			// SPA 列表重挂载可能导致 anchor 失效，等待后重取 anchor 重试一次。
 			if err := page.SleepRandom(300*time.Millisecond, 800*time.Millisecond); err != nil {
-				return fmt.Errorf("点击前滚动等待失败: %w", err)
+				return nil, fmt.Errorf("点击前滚动等待失败: %w", err)
 			}
 			anchor, err = findFeedCardAnchor(ctx, page, counter, feedID)
 			if err == nil {
@@ -50,22 +51,68 @@ func (a *NoteOpenAction) OpenFromCards(ctx context.Context, counter *evalTimeout
 				}`)
 			}
 			if err != nil {
-				return fmt.Errorf("点击前滚动到目标 anchor 失败: %w", err)
+				return nil, fmt.Errorf("点击前滚动到目标 anchor 失败: %w", err)
 			}
 		} else {
-			return fmt.Errorf("点击前滚动到目标 anchor 失败: %w", err)
+			return nil, fmt.Errorf("点击前滚动到目标 anchor 失败: %w", err)
 		}
 	}
 	if err := page.SleepRandom(600*time.Millisecond, 1800*time.Millisecond); err != nil {
-		return fmt.Errorf("点击前等待目标 anchor 稳定失败: %w", err)
+		return nil, fmt.Errorf("点击前等待目标 anchor 稳定失败: %w", err)
 	}
 	// 命中校验仍在 JS 里做（elementFromPoint 必须命中 anchor 或其子节点），
 	// 但点击交给元素级点击：rod 在点击当刻重新读取元素盒子，不再按坐标点。
 	if err := validateFeedCardClickPoint(anchor); err != nil {
-		return fmt.Errorf("点击前目标 anchor 校验失败: %w", err)
+		return nil, fmt.Errorf("点击前目标 anchor 校验失败: %w", err)
+	}
+	return func() error { return anchor.Click(proto.InputMouseButtonLeft, 1) }, nil
+}
+
+func (a *NoteOpenAction) openCard(ctx context.Context, counter *evalTimeoutCounter, feedID string,
+	prepare func(context.Context, *hrod.Page, *evalTimeoutCounter, string) (func() error, error),
+) error {
+	a.recoveryErr = nil
+	a.recoveryProbeErr = nil
+	trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace)
+	if a.slowCardRecovery {
+		original := a.page.Rod.GetContext()
+		if trace == nil {
+			trace = &detailWaitTrace{}
+			ctx = context.WithValue(ctx, detailWaitTraceKey{}, trace)
+		}
+		trace.parent, trace.page, trace.split = ctx, original, true
+		var cancel context.CancelFunc
+		if end, ok := original.Deadline(); ok {
+			ctx, cancel = context.WithDeadline(ctx, end)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
+		defer cancel()
+		stop := context.AfterFunc(original, cancel)
+		defer stop()
+		if err := original.Err(); err != nil {
+			return err
+		}
+	}
+	base := a.page.Context(ctx)
+	clickPage := base.Timeout(60 * time.Second)
+	scan, page := ctx, clickPage
+	if a.slowCardRecovery {
+		scan, page = clickPage.Rod.GetContext(), base
+	}
+	click, err := prepare(scan, clickPage, counter, feedID)
+	if err != nil {
+		return err
+	}
+	if a.slowCardRecovery {
+		if _, err := trace.contextErr(scan); err != nil {
+			return err
+		}
+	} else {
+		scan = nil
 	}
 	recoveredFrom, err := clickAndWaitWithRecovery(
-		func() error { return anchor.Click(proto.InputMouseButtonLeft, 1) },
+		scan, click,
 		func() error { return waitFeedDetailVisible(ctx, page, counter, feedID) },
 		func(err error) bool { return a.recoverOpenAttempt(ctx, page, counter, feedID, err) },
 	)
@@ -79,11 +126,17 @@ func (a *NoteOpenAction) OpenFromCards(ctx context.Context, counter *evalTimeout
 	return nil
 }
 
-func clickAndWaitWithRecovery(click, wait func() error, recover func(error) bool) (recoveredFrom, err error) {
+func clickAndWaitWithRecovery(scan context.Context, click, wait func() error, recover func(error) bool) (recoveredFrom, err error) {
 	// hrod Element.Click 先做等待可交互等点击前准备，再派发真实点击；仅凭返回 error
 	// 无法可靠区分准备失败与已派发后的不确定错误，故点击错误一律 fail-closed，不做恢复。
 	if clickErr := click(); clickErr != nil {
 		return nil, fmt.Errorf("Click 返回错误，点击结果未知: %w", clickErr)
+	}
+	if scan != nil {
+		trace, _ := scan.Value(detailWaitTraceKey{}).(*detailWaitTrace)
+		if _, err := trace.contextErr(scan); err != nil {
+			return nil, fmt.Errorf("点击阶段已到期或取消: %w", err)
+		}
 	}
 	if waitErr := wait(); waitErr != nil {
 		if recover != nil && recover(waitErr) {
@@ -185,7 +238,7 @@ const (
 )
 
 func waitFeedDetailVisible(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) error {
-	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil {
+	if trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace); trace != nil && !trace.split {
 		trace.parent, trace.page = ctx, page.Rod.GetContext()
 	}
 	return waitFeedDetailVisibleWith(ctx, feedID, page.Err,
@@ -205,7 +258,28 @@ type detailWaitTrace struct {
 	PrimaryExitReason  string `json:"primary_exit_reason"`
 	RecoveryExitReason string `json:"recovery_exit_reason,omitempty"`
 	parent, page context.Context
+	split    bool
 	slow     bool
+}
+
+func (trace *detailWaitTrace) contextErr(ctx context.Context) (string, error) {
+	err := ctx.Err()
+	if trace != nil && (trace.split || err != nil) {
+		if trace.parent != nil {
+			if parentErr := trace.parent.Err(); parentErr != nil {
+				return "parent", parentErr
+			}
+		}
+		if trace.split || trace.slow && trace.page != nil {
+			if pageErr := trace.page.Err(); pageErr != nil {
+				return "page", pageErr
+			}
+			if end, ok := trace.page.Deadline(); trace.split && ok && !time.Now().Before(end) {
+				return "page", context.DeadlineExceeded
+			}
+		}
+	}
+	return "", err
 }
 
 func detailLeftUS(ctx context.Context, now time.Time) *int64 {
@@ -349,14 +423,12 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		}
 		return source + "_deadline"
 	}
-	waitContextError := func(ctxErr, probeErr error) error {
+	waitContextError := func(source string, ctxErr, probeErr error) error {
 		exit = "wait_deadline"
-		if phase == "primary" {
+		if source != "" {
+			exit = contextExit(source, ctxErr)
+		} else if phase == "primary" {
 			exit = contextExit("parent", ctxErr)
-		} else if trace != nil && trace.parent != nil && trace.parent.Err() != nil {
-			exit = contextExit("parent", trace.parent.Err())
-		} else if slow && trace.page != nil && trace.page.Err() != nil {
-			exit = contextExit("page", trace.page.Err())
 		}
 		if probeErr != nil && IsFatalRendererError(probeErr) {
 			return errors.Join(ctxErr, probeErr)
@@ -374,16 +446,26 @@ func waitFeedDetailVisibleWithMatcherPhase(
 		return newDetailVisibilityWaitError(phase, "transient_error", cause, probes, validSamples, last)
 	}
 
+	waitPageError := func(err error) error {
+		if trace != nil && trace.split {
+			if source, ctxErr := trace.contextErr(ctx); ctxErr != nil {
+				return waitContextError(source, ctxErr, nil)
+			}
+			return waitContextError("", err, nil)
+		}
+		exit = contextExit("page", err)
+		return err
+	}
+
 	for time.Now().Before(deadline) {
 		if stopUnmatched() {
 			break
 		}
-		if err := ctx.Err(); err != nil {
-			return waitContextError(err, nil)
+		if source, err := trace.contextErr(ctx); err != nil {
+			return waitContextError(source, err, nil)
 		}
 		if err := pageErr(); err != nil {
-			exit = contextExit("page", err)
-			return err
+			return waitPageError(err)
 		}
 		probes++
 		probeCtx := waitCtx
@@ -399,16 +481,18 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			probeCtx = context.WithValue(waitCtx, detailProbeTraceKey{}, &(*samples)[probes-1])
 		}
 		probeResult, err := probe(probeCtx)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return waitContextError(ctxErr, err)
+		if source, ctxErr := trace.contextErr(ctx); ctxErr != nil {
+			return waitContextError(source, ctxErr, err)
 		}
 		if slow && !time.Now().Before(deadline) {
-			return waitContextError(context.DeadlineExceeded, err)
+			if source, ctxErr := trace.contextErr(ctx); ctxErr != nil {
+				return waitContextError(source, ctxErr, err)
+			}
+			return waitContextError("", context.DeadlineExceeded, err)
 		}
 		if slow && err == nil {
 			if pageFailure := pageErr(); pageFailure != nil {
-				exit = contextExit("page", pageFailure)
-				return pageFailure
+				return waitPageError(pageFailure)
 			}
 		}
 		if err != nil {
@@ -431,6 +515,11 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			if matched(probeResult, feedID) {
 				matchedSamples++
 				if matchedSamples >= 2 {
+					if trace != nil && trace.split {
+						if source, err := trace.contextErr(ctx); err != nil {
+							return waitContextError(source, err, nil)
+						}
+					}
 					exit = "matched"
 					return nil
 				}
@@ -442,8 +531,8 @@ func waitFeedDetailVisibleWithMatcherPhase(
 			break
 		}
 		if err := sleep(waitCtx, 300*time.Millisecond, 500*time.Millisecond); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return waitContextError(ctxErr, err)
+			if source, ctxErr := trace.contextErr(ctx); ctxErr != nil {
+				return waitContextError(source, ctxErr, err)
 			}
 			if errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(deadline) {
 				break
@@ -481,7 +570,8 @@ func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page
 	if !isRecoverableOpenAttemptError(cause) {
 		return false
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace)
+	if _, ctxErr := trace.contextErr(ctx); ctxErr != nil {
 		if a != nil && !errors.Is(cause, ctxErr) {
 			a.recoveryProbeErr = ctxErr
 		}
@@ -501,11 +591,14 @@ func (a *NoteOpenAction) recoverOpenAttempt(ctx context.Context, page *hrod.Page
 	}
 	now := time.Now()
 	deadline := now.Add(feedDetailRecoveryBudget)
-	trace, _ := ctx.Value(detailWaitTraceKey{}).(*detailWaitTrace)
 	if a != nil && a.slowCardRecovery && eligibleForSlowDetailRecovery(trace, cause) {
 		pageCtx := page.Rod.GetContext()
+		parent := ctx
+		if trace.split {
+			parent = trace.parent
+		}
 		limit := now.Add(15 * time.Second)
-		if end, ok := ctx.Deadline(); ok && end.Add(-75*time.Second).Before(limit) {
+		if end, ok := parent.Deadline(); ok && end.Add(-75*time.Second).Before(limit) {
 			limit = end.Add(-75 * time.Second)
 		}
 		if end, ok := pageCtx.Deadline(); ok && end.Before(limit) {
