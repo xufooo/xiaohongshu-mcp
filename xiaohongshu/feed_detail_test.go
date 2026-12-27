@@ -45,6 +45,7 @@ func TestDecideCommentCompletion(t *testing.T) {
 		wantHasMore bool
 	}{
 		{name: "无评论荒地", progress: commentProgress{NoComments: true, AtEnd: true}, config: full, wantComp: true, wantReason: ""},
+		{name: "荒地与正总数冲突", progress: commentProgress{NoComments: true, AtEnd: true, Total: 1}, config: full, totalItems: 1, wantReason: "seen_count_below_total_items", wantHasMore: true},
 		{name: "荒地但hasMore禁止complete", progress: commentProgress{NoComments: true, AtEnd: true}, config: full, hasMore: true, wantComp: false, wantReason: "more_comments_available"},
 		{name: "父评论未到底", progress: commentProgress{AtEnd: false}, config: full, wantComp: false, wantReason: "parent_comments_not_at_end"},
 		{name: "loader仍有更多禁止complete", progress: commentProgress{AtEnd: true}, config: full, totalItems: 133, seenCount: 133, hasMore: true, wantComp: false, wantReason: "more_comments_available"},

@@ -85,13 +85,33 @@ const domReplyJS = `
 		const top = parent.querySelector(":scope > .comment-item") || parent;
 		return top.getAttribute("id") || parent.dataset?.id || parent.getAttribute("data-comment-id") || top.dataset?.id || top.getAttribute("data-comment-id") || "";
 	};
+	const commentBody = (item) => {
+		const skip = ".comment-item, .comment-item-sub, .parent-comment, .children-comments, .reply-container, .author-wrapper, .name, .nickname, .interactions, .like, .show-more, button, [class*='placeholder']";
+		const read = (node) => {
+			let text = "";
+			for (const child of node.childNodes) {
+				if (child.nodeType === 3) text += child.textContent;
+				else if (child.nodeType === 1 && !child.matches(skip)) text += child.tagName === "BR" ? " " : read(child);
+			}
+			return text;
+		};
+		const bodies = item.querySelectorAll(".content, .note-text");
+		let owned = false;
+		for (const node of bodies) {
+			if (node.closest(skip) !== item) continue;
+			owned = true;
+			const text = clean(node.querySelector(skip) ? read(node) : node.innerText);
+			if (text) return text;
+		}
+		return owned ? "" : clean(read(item));
+	};
 	const replyItems = (parent) => {
 		const seen = new Set([commentParentID(parent)]);
 		const items = [];
 		for (const sub of parent.querySelectorAll(":scope > .children-comments > .comment-item-sub, :scope > .reply-container > .list-container > .comment-item")) {
 			const id = sub.getAttribute("id") || sub.dataset?.id || sub.getAttribute("data-comment-id") || "";
 			if (!id.trim() || id.startsWith("idx_") || seen.has(id)) continue;
-			const content = clean(sub.querySelector(".content, .note-text, [class*='content']")?.innerText ?? sub.innerText);
+			const content = commentBody(sub);
 			if (!content) continue;
 			seen.add(id);
 			items.push({sub, id, content});
@@ -111,7 +131,7 @@ const domCommentExtractorJS = domReplyJS + `
 		if (!root) return [];
 		return Array.from(root.querySelectorAll(".parent-comment")).map((parent) => {
 		const top = parent.querySelector(":scope > .comment-item") || parent;
-		const content = clean(top.querySelector(".content, .note-text, [class*='content']")?.innerText ?? top.innerText);
+		const content = commentBody(top);
 		const user = clean(top.querySelector(".author-wrapper .name, .name, .nickname, [class*='name']")?.innerText);
 		const likeText = clean(top.querySelector(".interactions .like, .like, [class*='like']")?.innerText);
 		const subComments = replyItems(parent).map(({sub, id, content}) => {

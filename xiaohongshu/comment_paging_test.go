@@ -1676,3 +1676,82 @@ func TestCommentReplyCompletionFromDOM(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialEmptyParentDeliveredAfterHydration(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "feed-1")
+	ctx := context.Background()
+	if _, err := page.Rod.Eval(`() => {` + domCleanJS + domReplyJS + `
+		for (const kind of ["parent-comment", "comment-item", "comment-item-sub"]) {
+			const item = document.createElement("div");
+			item.className = kind;
+			for (const [html, want] of [
+				['<span>abc</span>', 'abc'],
+				['a<span>b</span>c', 'abc'],
+				['<span class="content-wrapper">abc</span><div class="children-comments"><div class="comment-item-sub"><span class="content">child</span></div></div>', 'abc'],
+				['<span class="note-text">a<span class="content">b</span>c</span>', 'abc'],
+				['<div class="content"></div><div class="content-wrapper"><span class="name">nick</span></div>', ''],
+				['<div class="content"></div><div class="content-placeholder">加载中</div>', ''],
+				['<div class="content"><div class="comment-item-sub"><span class="content">child</span></div></div>', '']
+			]) {
+				item.innerHTML = html;
+				if (commentBody(item) !== want) throw new Error(kind + ": " + html);
+			}
+		}
+		const parent = document.querySelector("#parent-1");
+		parent.querySelector(".content").remove();
+		parent.nextElementSibling.innerHTML = '<div class="list-container"><div class="comment-item" id="r"><div class="content-placeholder"></div><div class="content">reply</div></div><div class="comment-item" id="shell"><span class="name">nick</span></div></div>';
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := extractCommentsPageWithProgressFromDOM(ctx, page, "feed-1")
+	if err != nil || len(snap.Comments) != 1 || len(snap.Comments[0].SubComments) != 1 {
+		t.Fatalf("initial: %+v %v", snap, err)
+	}
+	p := snap.Comments[0]
+	r := p.SubComments[0]
+	if commentBatchKey(0, p) != "" || commentBatchKey(0, r) != "r" || r.Content != "reply" {
+		t.Fatalf("initial keys: %+v", p)
+	}
+	if _, err := page.Rod.Eval(`() => document.querySelector("#parent-1").insertAdjacentHTML("beforeend", '<div class="content"></div><div class="note-text">parent</div>')`); err != nil {
+		t.Fatal(err)
+	}
+	input := &CommentCursor{FeedID: "feed-1", Round: 1, ReturnedIDs: []string{r.ID}}
+	got, _, more, err := loadCommentsBatch(ctx, page, CommentLoadConfig{}, input, 2)
+	if err != nil || more || len(got) != 1 || got[0].ID != p.ID || got[0].Content != "parent" {
+		t.Fatalf("hydrated: %+v more=%v err=%v", got, more, err)
+	}
+}
+
+func TestReplyStallIsPerParent(t *testing.T) {
+	for _, grow := range []bool{true, false} {
+		page := newOfficialURLCommentPagingPage(t, "feed-1")
+		if _, err := page.Rod.Eval(`(grow) => {
+			const parent = document.querySelector("#noteContainer .parent-comment");
+			parent.querySelector(".reply-container").innerHTML = '<button class="show-more">展开 1 条回复</button>';
+			const other = parent.cloneNode(true);
+			other.dataset.id = other.querySelector(".comment-item").id = "second";
+			parent.after(other);
+			window.clicks = "";
+			parent.querySelector("button").onclick = () => window.clicks += "A";
+			other.querySelector("button").onclick = function() {
+				window.clicks += "B";
+				if (grow) this.outerHTML = '<div class="list-container"><div class="comment-item" id="r">reply</div></div>';
+			};
+		}`, grow); err != nil {
+			t.Fatal(err)
+		}
+		input := &CommentCursor{FeedID: "feed-1", Round: 1, ReturnedIDs: []string{"parent-1", "second"}}
+		out, err := loadCommentsBatchOutcome(context.Background(), page, CommentLoadConfig{ClickMoreReplies: true}, input, 2)
+		clicks, evalErr := page.Rod.Eval(`() => window.clicks`)
+		if evalErr != nil || clicks.Value.Str() != "AB" || !out.progress.RepliesUnconfirmed {
+			t.Fatalf("clicks=%v progress=%+v err=%v", clicks, out.progress, evalErr)
+		}
+		if grow {
+			if err != nil || !out.hasMore || len(out.comments) != 1 || out.comments[0].ID != "r" || out.nextCursor == nil || out.nextCursor.requiredReplies["parent-1"] != 1 || len(out.nextCursor.requiredReplies) != 1 {
+				t.Fatalf("second parent: %+v %v", out, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "无进展") || out.hasMore || out.nextCursor != nil {
+			t.Fatalf("all stalled: %+v %v", out, err)
+		}
+	}
+}

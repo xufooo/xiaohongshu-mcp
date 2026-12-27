@@ -425,7 +425,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 		moreVisible := false
 		for _, comment := range comments {
 			key := commentBatchKey(len(batch), comment)
-			if key == "" || strings.TrimSpace(comment.Content) == "" {
+			if key == "" {
 				continue
 			}
 			if _, ok := returned[key]; ok {
@@ -451,7 +451,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 
 	var batch []Comment
 	replyClicksTotal := 0
-	replyStall := false
+	stalled := make(map[string]bool)
 
 	inputBase := len(batchCursor.ReturnedIDs)
 	var progress commentProgress
@@ -503,8 +503,11 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 			break
 		}
 
+		if moreVisible && len(batch) >= maxItems {
+			return newOutcome(batch, batchCursor, true), nil
+		}
 		if config.ClickMoreReplies {
-			button, err := nextShowMoreButton(ctx, page, config.MaxRepliesThreshold)
+			button, err := nextShowMoreButton(ctx, page, config.MaxRepliesThreshold, stalled)
 			if err != nil {
 				if isEvalTimeout(err) {
 					logrus.Warnf("查询展开按钮超时，跳过本轮: %v", err)
@@ -518,8 +521,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 				}
 				// 每次只处理一个按钮：点击后 DOM 重排，其余按钮坐标漂移失效；
 				// 点完 collect 后 continue 下一轮重新查询，保证坐标最新（对齐 pre 语义）。
-				// 点击条件不满足（replyStall/8次上限）时**不 continue**，落到滚动路径打破空转。
-				if canClickReplies(replyStall, replyClicksTotal, config.MaxRepliesThreshold) {
+				if canClickReplies(stalled[button.ParentID], replyClicksTotal, config.MaxRepliesThreshold) {
 					before, countErr := countReplyItems(ctx, page, button.ParentID)
 					if countErr != nil {
 						if isEvalTimeout(countErr) {
@@ -536,10 +538,8 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 					replyClicksTotal++
 					batchCursor.ExpandRound++
 					if waitErr := waitReplyItemsChanged(ctx, page, button.ParentID, before, 3*time.Second); waitErr != nil {
-						// 对齐 pre：wait 失败（含增长停滞）只标记 replyStall，不 break，
-						// collect 后 continue 下一轮；下一轮受限时走 pre 式 return 路径。
 						logrus.Warnf("等待回复增长: %v", waitErr)
-						replyStall = true
+						stalled[button.ParentID] = true
 					}
 					more, moreVisible, collectedProgress, collectErr = collect(maxItems - len(batch))
 					if collectErr != nil {
@@ -549,18 +549,15 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 					batch = append(batch, more...)
 					continue
 				}
-				// 点击条件不满足（replyStall/8次上限）时**直接返回**（对齐 pre）：
-				// 有新评论 → hasMore=true 留给下批 cursor 续页；无新评论 → 报无进展。
-				// 不 break 绕收尾、不继续滚动（按钮不随滚动改变，会死循环滚动）。
 				if len(batchCursor.ReturnedIDs) > inputBase && ctx.Err() == nil {
-					logrus.Infof("子评论展开受限(replyStall=%v, 已展开%d)，返回续页", replyStall, replyClicksTotal)
+					logrus.Infof("子评论展开受限(replyStall=%v, 已展开%d)，返回续页", len(stalled) > 0, replyClicksTotal)
 					return newOutcome(batch, batchCursor, true), nil
 				}
-				logrus.Infof("子评论展开受限(replyStall=%v, 已展开%d)，无新评论返回无进展", replyStall, replyClicksTotal)
+				logrus.Infof("子评论展开受限(replyStall=%v, 已展开%d)，无新评论返回无进展", len(stalled) > 0, replyClicksTotal)
 				return commentBatchOutcome{progress: progress}, fmt.Errorf("评论滚动无进展，请重试")
 			}
 			// 无更多展开按钮：不报"无进展"，继续滚动加载
-			logrus.Infof("子评论展开停止(replyStall=%v, 已展开%d)，继续滚动", replyStall, replyClicksTotal)
+			logrus.Infof("子评论展开停止(replyStall=%v, 已展开%d)，继续滚动", len(stalled) > 0, replyClicksTotal)
 		}
 
 		// 滚动到底且无更多可见新评论：break 走收尾段（clickMoreReplies 兜底展开剩余按钮），
@@ -626,6 +623,9 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 	moreVisible = moreVisible || moreVisible2
 
 	idsGrew := len(batchCursor.ReturnedIDs) > inputBase
+	if moreVisible && idsGrew {
+		return newOutcome(batch, batchCursor, true), nil
+	}
 
 	if config.ClickMoreReplies {
 		// 主循环可能因 AtEnd/!moreVisible break 提前结束，剩余 showMore 按钮不会被点
@@ -634,7 +634,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 		// （如 434 评帖 144 父+290 子）只能读到滚动碰到的部分，漏掉未展开的子评论。
 		// 对齐 pre：无条件兜底（含 stall/受限后走收尾的情况），按钮耗尽或 20 轮上限由
 		// clickMoreReplies 内部处理，之后 idsGrew 判定决定续页/读完/无进展。
-		if err := clickMoreReplies(ctx, page, config.MaxRepliesThreshold, remaining, requiredReplies); err != nil {
+		if err := clickMoreReplies(ctx, page, config.MaxRepliesThreshold, remaining, requiredReplies, stalled); err != nil {
 			return partialOrError(fmt.Errorf("全量展开子评论失败: %w", err))
 		}
 		m, moreVisible2, collectedProgress, collectErr2 := collect(maxItems - len(batch))
@@ -646,7 +646,10 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 		moreVisible = moreVisible || moreVisible2
 		idsGrew = len(batchCursor.ReturnedIDs) > inputBase
 
-		button, buttonErr := nextShowMoreButton(ctx, page, config.MaxRepliesThreshold)
+		if moreVisible && len(batch) >= maxItems {
+			return newOutcome(batch, batchCursor, true), nil
+		}
+		button, buttonErr := nextShowMoreButton(ctx, page, config.MaxRepliesThreshold, nil)
 		if buttonErr != nil {
 			return partialOrError(fmt.Errorf("评论展开按钮复检失败: %w", buttonErr))
 		}
@@ -656,10 +659,6 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 			}
 			return commentBatchOutcome{progress: progress}, fmt.Errorf("评论滚动无进展，请重试")
 		}
-	}
-
-	if moreVisible && len(batch) > 0 {
-		return newOutcome(batch, batchCursor, true), nil
 	}
 
 	if !progress.AtEnd {
@@ -673,14 +672,14 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 }
 
 func commentBatchKey(_ int, comment Comment) string {
-	if isValidCommentCursorID(comment.ID) {
+	if isValidCommentCursorID(comment.ID) && strings.TrimSpace(comment.Content) != "" {
 		return comment.ID
 	}
 	return ""
 }
 
 func (p commentProgress) empty(seen int) bool {
-	return p.NoComments && seen == 0 && !p.RemainingReplies && !p.RepliesUnconfirmed
+	return p.NoComments && p.Total <= 0 && seen == 0 && !p.RemainingReplies && !p.RepliesUnconfirmed
 }
 
 func decideCommentCompletion(progress commentProgress, config CommentLoadConfig, totalItems, seenCount int, hasMore bool) (bool, string, bool) {
@@ -883,7 +882,7 @@ func canClickReplies(replyStall bool, clicked int, maxRepliesThreshold int) bool
 	return clicked < 8 || maxRepliesThreshold == 0
 }
 
-func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold int, remainingDeadline func() time.Duration, requiredReplies map[string]int) error {
+func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold int, remainingDeadline func() time.Duration, requiredReplies map[string]int, stalled map[string]bool) error {
 	const maxRounds = 20
 	clicked := 0
 	for i := 0; i < maxRounds; i++ {
@@ -893,7 +892,7 @@ func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold 
 				break
 			}
 		}
-		button, err := nextShowMoreButton(ctx, page, maxRepliesThreshold)
+		button, err := nextShowMoreButton(ctx, page, maxRepliesThreshold, stalled)
 		if err != nil {
 			if isEvalTimeout(err) {
 				logrus.Warnf("检查子评论展开按钮超时，跳过本轮: %v", err)
@@ -919,7 +918,7 @@ func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold 
 		}
 		waitErr := waitReplyItemsChanged(ctx, page, button.ParentID, before, 7*time.Second)
 		if waitErr != nil {
-			// 对齐 pre：wait 失败只记录，继续下一轮（20 轮上限兜底）。
+			stalled[button.ParentID] = true
 			logrus.Debugf("等待子评论增长超时，继续下一轮: %v", waitErr)
 		}
 		if err := page.Sleep(4 * time.Second); err != nil {
@@ -933,8 +932,8 @@ func clickMoreReplies(ctx context.Context, page *hrod.Page, maxRepliesThreshold 
 
 // nextShowMoreButton 单次 Eval 返回第一个合格"展开子评论"按钮的坐标/父评论索引/文本/数量，
 // 并在 Eval 内将按钮滚动到评论区容器可见区域（pre 验证过的定位方式）。
-func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshold int) (*showMoreButtonSnapshot, error) {
-	result, err := evalQuick(ctx, page, `(maxRepliesThreshold) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+domCleanJS+domReplyJS+`
+func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshold int, stalled map[string]bool) (*showMoreButtonSnapshot, error) {
+	result, err := evalQuick(ctx, page, `(maxRepliesThreshold, stalled) => {`+xhsVisibleJS+xhsProbeFeedMatchJS+domCleanJS+domReplyJS+`
 		// 清除上一轮的标记：点击改用元素级（rod 会按点击当刻的盒子重新定位）。
 		document.querySelectorAll('[data-xhs-mcp-show-more]').forEach((el) => el.removeAttribute('data-xhs-mcp-show-more'));
 		// reply_limit=-1：一个子评论都不展开（跳过所有展开按钮）。
@@ -955,7 +954,7 @@ func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshol
 			const parent = btn.closest(".parent-comment");
 			const parentID = commentParentID(parent);
 			if (!parentID.trim() || parentID.startsWith("idx_")) continue;
-			if (counts.get(parentID) !== 1 || !visibleWithSize(btn)) continue;
+			if (stalled?.[parentID] === true || counts.get(parentID) !== 1 || !visibleWithSize(btn)) continue;
 			const match = text.match(/(\d+(?:\.\d+)?)\s*([万千])?/);
 			let count = match ? Number(match[1]) : 0;
 			if (match?.[2] === "万") count *= 10000;
@@ -978,7 +977,7 @@ func nextShowMoreButton(ctx context.Context, page *hrod.Page, maxRepliesThreshol
 			return JSON.stringify({ text, count, parentID, before: replyItems(parent).length });
 		}
 		return "";
-	}`, maxRepliesThreshold)
+	}`, maxRepliesThreshold, stalled)
 	if err != nil {
 		return nil, err
 	}
