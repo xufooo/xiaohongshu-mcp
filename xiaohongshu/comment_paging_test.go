@@ -1660,7 +1660,7 @@ func TestCommentReplyCompletionFromDOM(t *testing.T) {
 					parent.insertAdjacentHTML("beforeend", '<div class="children-comments"><div class="comment-item-sub" id="idx_1">invalid</div></div>');
 					if (name === "restored" || name.startsWith("retry")) parent.querySelector(".children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="a">A</div>');
 					if (name !== "expanded" && name !== "partial") return;
-					parent.querySelector(".children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="b">B</div><div class="comment-item-sub" id="a">duplicate</div>');
+					parent.querySelector(".children-comments").insertAdjacentHTML("beforeend", '<div class="comment-item-sub" id="b"><div class="content"><span class="note-text"><img></span></div></div><div class="comment-item-sub" id="a">duplicate</div>');
 					parent.querySelector(".reply-container").innerHTML = '<div class="list-container"><div class="comment-item" id="a">A</div></div>';
 				};
 			}`, tc.name, tc.total)
@@ -1719,7 +1719,7 @@ func TestCommentReplyCompletionFromDOM(t *testing.T) {
 			if err != nil || more || resp == nil || resp.Comments.Complete != (tc.reason == "") || resp.Comments.IncompleteReason != tc.reason || resp.Comments.SeenCount != tc.seen {
 				t.Fatalf("completion: %+v more=%v err=%v", resp, more, err)
 			}
-			if tc.name == "expanded" && (!commentCursorHasProgress(input, next) || strings.Join(next.ReturnedIDs, ",") != "parent-1,a,b" || len(outcome.comments) != 1 || outcome.comments[0].ID != "b") {
+			if tc.name == "expanded" && (!commentCursorHasProgress(input, next) || strings.Join(next.ReturnedIDs, ",") != "parent-1,a,b" || len(outcome.comments) != 1 || outcome.comments[0].ID != "b" || outcome.comments[0].Content != "" || !outcome.comments[0].HasBodyImage) {
 				t.Fatalf("expanded: %+v", outcome)
 			}
 		})
@@ -1745,6 +1745,14 @@ func TestInitialEmptyParentDeliveredAfterHydration(t *testing.T) {
 				item.innerHTML = html;
 				if (commentBody(item) !== want) throw new Error(kind + ": " + html);
 			}
+			for (const cls of ["avatar", "decor", "badge", "icon", "author-wrapper", "nickname", "interactions", "like", "show-more", "placeholder", "comment-item-sub", "comment-item", "parent-comment", "reply-container", "children-comments"]) {
+				item.innerHTML = '<div class="content"><span class="' + cls + '"><img></span></div>';
+				if (hasBodyImage(item, "valid")) throw new Error(cls);
+			}
+			item.innerHTML = '<img><div class="avatar"><div class="content"><img></div></div>';
+			if (hasBodyImage(item, "valid")) throw new Error(kind);
+			item.innerHTML = '<span class="note-text"><img></span>';
+			if (!hasBodyImage(item, "valid") || hasBodyImage(item, " ") || hasBodyImage(item, "idx_1")) throw new Error(kind);
 		}
 		const parent = document.querySelector("#parent-1");
 		parent.querySelector(".content").remove();
@@ -1768,6 +1776,16 @@ func TestInitialEmptyParentDeliveredAfterHydration(t *testing.T) {
 	got, _, more, err := loadCommentsBatch(ctx, page, CommentLoadConfig{}, input, 2)
 	if err != nil || more || len(got) != 1 || got[0].ID != p.ID || got[0].Content != "parent" {
 		t.Fatalf("hydrated: %+v more=%v err=%v", got, more, err)
+	}
+	if _, err := page.Rod.Eval(`() => {
+		document.querySelector("#parent-1 .note-text").innerHTML = '<img>';
+		document.querySelector("#r .content").innerHTML = '<img>';
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	got, next, more, err := loadCommentsBatch(ctx, page, CommentLoadConfig{}, input, 2)
+	if err != nil || more || len(got) != 1 || got[0].ID != p.ID || got[0].Content != "" || !got[0].HasBodyImage || len(got[0].SubComments) != 0 || strings.Join(next.ReturnedIDs, ",") != "r,parent-1" {
+		t.Fatalf("image hydration: %+v cursor=%+v err=%v", got, next, err)
 	}
 }
 

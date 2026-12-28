@@ -672,7 +672,7 @@ func loadCommentsBatchOutcome(ctx context.Context, page *hrod.Page, config Comme
 }
 
 func commentBatchKey(_ int, comment Comment) string {
-	if isValidCommentCursorID(comment.ID) && strings.TrimSpace(comment.Content) != "" {
+	if isValidCommentCursorID(comment.ID) && (strings.TrimSpace(comment.Content) != "" || comment.HasBodyImage) {
 		return comment.ID
 	}
 	return ""

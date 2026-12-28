@@ -85,8 +85,20 @@ const domReplyJS = `
 		const top = parent.querySelector(":scope > .comment-item") || parent;
 		return top.getAttribute("id") || parent.dataset?.id || parent.getAttribute("data-comment-id") || top.dataset?.id || top.getAttribute("data-comment-id") || "";
 	};
+	const bodySkip = ".comment-item, .comment-item-sub, .parent-comment, .children-comments, .reply-container, .author-wrapper, .name, .nickname, .interactions, .like, .show-more, button, [class*='placeholder']";
+	const imageSkip = bodySkip + ", [role='button'], [class*='avatar' i], [class*='author' i], [class*='name' i], [class*='badge' i], [class*='icon' i], [class*='decor' i], [class*='interact' i], [class*='action' i], [class*='like' i], [class*='skeleton' i]";
+	const hasBodyImage = (item, id) => {
+		if (!id.trim() || id.trim().startsWith("idx_")) return false;
+		for (const body of item.querySelectorAll(".content, .note-text")) {
+			if (body.closest(imageSkip) !== item) continue;
+			for (const img of body.querySelectorAll("img")) {
+				if (img.closest(imageSkip) === item) return true;
+			}
+		}
+		return false;
+	};
 	const commentBody = (item) => {
-		const skip = ".comment-item, .comment-item-sub, .parent-comment, .children-comments, .reply-container, .author-wrapper, .name, .nickname, .interactions, .like, .show-more, button, [class*='placeholder']";
+		const skip = bodySkip;
 		const read = (node) => {
 			let text = "";
 			for (const child of node.childNodes) {
@@ -112,9 +124,10 @@ const domReplyJS = `
 			const id = sub.getAttribute("id") || sub.dataset?.id || sub.getAttribute("data-comment-id") || "";
 			if (!id.trim() || id.startsWith("idx_") || seen.has(id)) continue;
 			const content = commentBody(sub);
-			if (!content) continue;
+			const image = hasBodyImage(sub, id);
+			if (!content && !image) continue;
 			seen.add(id);
-			items.push({sub, id, content});
+			items.push({sub, id, content, hasBodyImage: image});
 		}
 		return items;
 	};
@@ -131,16 +144,18 @@ const domCommentExtractorJS = domReplyJS + `
 		if (!root) return [];
 		return Array.from(root.querySelectorAll(".parent-comment")).map((parent) => {
 		const top = parent.querySelector(":scope > .comment-item") || parent;
+		const id = commentParentID(parent);
 		const content = commentBody(top);
 		const user = clean(top.querySelector(".author-wrapper .name, .name, .nickname, [class*='name']")?.innerText);
 		const likeText = clean(top.querySelector(".interactions .like, .like, [class*='like']")?.innerText);
-		const subComments = replyItems(parent).map(({sub, id, content}) => {
+		const subComments = replyItems(parent).map(({sub, id, content, hasBodyImage}) => {
 			const subUser = clean(sub.querySelector(".author-wrapper .name, .name, .nickname, [class*='name']")?.innerText);
 			const subLikeText = clean(sub.querySelector(".interactions .like, .like, [class*='like']")?.innerText);
 			return {
 				id,
 				noteId: feedID,
 				content,
+				hasBodyImage,
 				likeCount: (subLikeText.match(/([\d.万wWkK]+)/) || ["", ""])[1],
 				userInfo: { nickname: subUser, nickName: subUser },
 				subComments: [],
@@ -148,7 +163,8 @@ const domCommentExtractorJS = domReplyJS + `
 			};
 		});
 		return {
-			id: commentParentID(parent),
+			id,
+			hasBodyImage: hasBodyImage(top, id),
 			noteId: feedID,
 			content,
 			likeCount: (likeText.match(/([\d.万wWkK]+)/) || ["", ""])[1],
@@ -157,7 +173,7 @@ const domCommentExtractorJS = domReplyJS + `
 			subComments,
 			showTags: []
 		};
-	}).filter((comment) => keepEmpty || comment.content || comment.subComments.length);
+	}).filter((comment) => keepEmpty || comment.content || comment.hasBodyImage || comment.subComments.length);
 	};
 `
 

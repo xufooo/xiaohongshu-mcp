@@ -688,7 +688,7 @@ func assertServiceCommentBatch(t *testing.T, detail *xiaohongshu.FeedDetailRespo
 	visit = func(comments []xiaohongshu.Comment) {
 		for _, comment := range comments {
 			count++
-			if comment.ID == "" || strings.TrimSpace(comment.Content) == "" || seen[comment.ID] {
+			if comment.ID == "" || (strings.TrimSpace(comment.Content) == "" && !comment.HasBodyImage) || seen[comment.ID] {
 				t.Fatalf("批次包含空内容、无稳定 ID 或重复评论: %+v", comment)
 			}
 			seen[comment.ID] = true
@@ -5275,6 +5275,10 @@ func TestGetFeedDetailCommentsBatchSessionProductionCommitBoundary(t *testing.T)
 			inputCursor := &xiaohongshu.CommentCursor{FeedID: serviceCommentFeedID, ReturnedIDs: []string{"already-returned", "already-returned", "idx_legacy", ""}}
 			if tt.noGrowth {
 				inputCursor.ReturnedIDs = []string{"parent-1", "reply-1", "reply-2", "reply-3", "parent-1", "idx_legacy", ""}
+			} else if !tt.failRecord {
+				if _, err := page.Rod.Eval(`() => { document.querySelector("#reply-1 .content").innerHTML = '<span class="note-text"><img></span>'; }`); err != nil {
+					t.Fatal(err)
+				}
 			}
 			wantInputCursor := *inputCursor
 			wantInputCursor.ReturnedIDs = append([]string(nil), inputCursor.ReturnedIDs...)
@@ -5347,6 +5351,10 @@ func TestGetFeedDetailCommentsBatchSessionProductionCommitBoundary(t *testing.T)
 			replay, replayErr := service.GetFeedDetailCommentsBatch(context.Background(), serviceCommentFeedID, "", "input", maxItems, config)
 			if replayErr != nil || !reflect.DeepEqual(result, replay) {
 				t.Fatalf("成功批次 replay 应稳定返回原响应: equal=%v err=%v", reflect.DeepEqual(result, replay), replayErr)
+			}
+			wire, err := json.Marshal(replay)
+			if err != nil || !strings.Contains(string(wire), `"id":"reply-1"`) || !strings.Contains(string(wire), `"content":"","hasBodyImage":true`) || strings.Contains(string(wire), `"hasBodyImage":false`) {
+				t.Fatalf("image replay: %s %v", wire, err)
 			}
 		})
 	}

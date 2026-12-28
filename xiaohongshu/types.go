@@ -182,6 +182,7 @@ type Comment struct {
 	ID              string    `json:"id"`
 	NoteID          string    `json:"noteId"`
 	Content         string    `json:"content"`
+	HasBodyImage    bool      `json:"hasBodyImage,omitempty"`
 	LikeCount       string    `json:"likeCount"`
 	CreateTime      int64     `json:"createTime"`
 	IPLocation      string    `json:"ipLocation"`
