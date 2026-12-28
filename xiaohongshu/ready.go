@@ -119,6 +119,22 @@ type xhsReadyProbe struct {
 // 其他 kind 首次命中即成功（300-500ms 轮询）。超时后使用最后一次 scoped probe
 // 完成 URL fallback 与诊断（对齐 pre，不换 full probe）。同时检测风险信号，发现风险立即返回。
 func WaitForXHSReady(page *hrod.Page, opts XHSReadyOptions) error {
+	return waitForXHSReady(page, opts, nil)
+}
+
+func (e *StartPageEvidence) observeLast(p xhsReadyProbe) {
+	if p.URL == "" {
+		return
+	}
+	route := "unconfirmed"
+	if homeFeedRoute(p.URL) {
+		route = "home"
+	}
+	e.lastSample = fmt.Sprintf("%s last_feed=%t last_input=%t last_risk=%t", route,
+		p.HomeFeedCount > 0 || p.FeedCardCount > 0, p.SearchInputInFeedsReady, p.RiskText != "")
+}
+
+func waitForXHSReady(page *hrod.Page, opts XHSReadyOptions, e *StartPageEvidence) error {
 	if opts.Kind == "" {
 		opts.Kind = XHSReadyHome
 	}
@@ -157,7 +173,11 @@ func WaitForXHSReady(page *hrod.Page, opts XHSReadyOptions) error {
 				return "", false, fatalWait(fmt.Errorf("页面出现风险信号: %s; %s", probe.RiskText, formatXHSReadyProbe(probe)))
 			}
 			ready := isXHSReady(probe, opts.Kind, opts.FeedID, false)
-			return "", xhsReadyDecision(opts.Kind, &stability, time.Now(), ready), nil
+			passed := xhsReadyDecision(opts.Kind, &stability, time.Now(), ready)
+			if e != nil && passed {
+				e.stablePassed = true
+			}
+			return "", passed, nil
 		},
 		OnReady: func() { probeWatchdogSelectors(page, opts) },
 		OnExhausted: func() error {
@@ -176,6 +196,9 @@ func WaitForXHSReady(page *hrod.Page, opts XHSReadyOptions) error {
 				opts.Kind, opts.Timeout, formatXHSReadyProbe(last))
 		},
 	})
+	if e != nil {
+		e.observeLast(last)
+	}
 	logrus.Debugf("ready_probe_summary target_id=%s kind=%s probe_deadlines=%d wait_deadlines=%d ready=%t",
 		page.Rod.TargetID, opts.Kind, probeDeadlines, waitDeadlines, waitErr == nil)
 	return waitErr

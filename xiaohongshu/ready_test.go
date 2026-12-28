@@ -11,6 +11,22 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+func TestStartPageLastSample(t *testing.T) {
+	e := StartPageEvidence{step: "wait_navigated", navigateCalled: true}
+	if e.String() != "step=wait_navigated navigate_called=true last_sample=unknown stable_passed=false" {
+		t.Fatal(e)
+	}
+	e.observeLast(xhsReadyProbe{URL: ExploreURL + "?private", Title: "private", FeedCardCount: 1})
+	e.observeLast(xhsReadyProbe{})
+	if e.lastSample != "home last_feed=true last_input=false last_risk=false" {
+		t.Fatal(e)
+	}
+	e.observeLast(xhsReadyProbe{URL: "https://example.org/?xiaohongshu.com", RiskText: "private"})
+	if e.lastSample != "unconfirmed last_feed=false last_input=false last_risk=true" {
+		t.Fatal(e)
+	}
+}
+
 func TestHomeSearchReadyRequiresInputSignal(t *testing.T) {
 	probe := xhsReadyProbe{
 		URL:                     "https://www.xiaohongshu.com/explore",

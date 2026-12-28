@@ -102,6 +102,10 @@ func TestEnsureReadyOnCancelledContextDoesNotNavigate(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || count.Load() != 0 {
 		t.Fatalf("取消请求应原样返回且不导航: err=%v requests=%d", err, count.Load())
 	}
+	e, err := EnsureStartPage(p.Context(ctx))
+	if !errors.Is(err, context.Canceled) || e.String() != "step=route_check navigate_called=false last_sample=unknown stable_passed=false" {
+		t.Fatalf("evidence=%s err=%v", e, err)
+	}
 }
 
 type quickConfirmGateHook struct {

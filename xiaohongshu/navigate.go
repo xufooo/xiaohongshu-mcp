@@ -131,17 +131,47 @@ func onHomeFeedPage(page *hrod.Page) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	u, err := url.Parse(info.URL)
+	return homeFeedRoute(info.URL), nil
+}
+
+func homeFeedRoute(raw string) bool {
+	u, err := url.Parse(raw)
 	if err != nil {
-		return false, nil
+		return false
 	}
 	path := strings.TrimRight(u.Path, "/")
-	return u.Scheme == "https" && strings.EqualFold(u.Host, "www.xiaohongshu.com") && (path == "" || path == "/explore"), nil
+	return u.Scheme == "https" && strings.EqualFold(u.Host, "www.xiaohongshu.com") && (path == "" || path == "/explore")
+}
+
+type StartPageEvidence struct {
+	step, lastSample string
+	navigateCalled   bool
+	stablePassed     bool
+}
+
+func (e StartPageEvidence) String() string {
+	if e.step == "" {
+		e.step = "not_started"
+	}
+	if e.lastSample == "" {
+		e.lastSample = "unknown"
+	}
+	return fmt.Sprintf("step=%s navigate_called=%t last_sample=%s stable_passed=%t", e.step, e.navigateCalled, e.lastSample, e.stablePassed)
+}
+
+func EnsureStartPage(page *hrod.Page) (StartPageEvidence, error) {
+	e := StartPageEvidence{step: "route_check"}
+	err := ensureReadyOn(page, ExploreURL, XHSReadyHomeSearch, 0, &e)
+	return e, err
 }
 
 // EnsureReadyOn 目标页已经就绪时跳过重复导航，否则导航过去再等就绪。
 // 只复用同一活跃会话的页面，不缓存其他操作已归还的页面。
 func EnsureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout time.Duration) error {
+	return ensureReadyOn(page, target, kind, timeout, nil)
+}
+
+func ensureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout time.Duration, e *StartPageEvidence) error {
 	ctx := page.Rod.GetContext()
 	pageID := page.Rod.TargetID
 	if err := ctx.Err(); err != nil {
@@ -152,8 +182,11 @@ func EnsureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout ti
 		return err
 	}
 	if alreadyOnTarget {
+		if e != nil {
+			e.step = "quick_confirm"
+		}
 		quickStarted := time.Now()
-		err := WaitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: readyProbeTimeout})
+		err := waitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: readyProbeTimeout}, e)
 		logrus.Debugf("ensure_ready target_id=%s phase=quick_confirm end elapsed_ms=%d executed=true ready=%t err=%v", pageID, time.Since(quickStarted).Milliseconds(), err == nil, err)
 		if err == nil {
 			if err := ctx.Err(); err != nil {
@@ -169,12 +202,18 @@ func EnsureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout ti
 		if isFatalWaitError(err) {
 			return err
 		}
+		if e != nil {
+			e.step = "route_recheck"
+		}
 		stillOnTarget, routeErr := onURL(page, target)
 		if routeErr != nil {
 			return routeErr
 		}
 		if stillOnTarget {
-			if err := WaitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: timeout}); err != nil {
+			if e != nil {
+				e.step = "wait_existing"
+			}
+			if err := waitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: timeout}, e); err != nil {
 				return err
 			}
 			atomic.AddInt64(&navigationSkipped, 1)
@@ -184,13 +223,19 @@ func EnsureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout ti
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e != nil {
+		*e = StartPageEvidence{step: "navigate", navigateCalled: true}
+	}
 	navStarted := time.Now()
 	if err := page.Navigate(target); err != nil {
 		logrus.Debugf("ensure_ready target_id=%s phase=navigation end elapsed_ms=%d executed=true err=%v", pageID, time.Since(navStarted).Milliseconds(), err)
 		return fmt.Errorf("navigate to %s failed: %w", target, err)
 	}
 	logrus.Debugf("ensure_ready target_id=%s phase=navigation end elapsed_ms=%d executed=true err=<nil>", pageID, time.Since(navStarted).Milliseconds())
-	return WaitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: timeout})
+	if e != nil {
+		e.step = "wait_navigated"
+	}
+	return waitForXHSReady(page, XHSReadyOptions{Kind: kind, Timeout: timeout}, e)
 }
 
 func (n *NavigateAction) ToProfilePage(ctx context.Context) error {
