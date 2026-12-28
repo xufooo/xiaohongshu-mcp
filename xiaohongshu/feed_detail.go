@@ -756,26 +756,32 @@ func scrollNoteScroller(ctx context.Context, page *hrod.Page, delta float64) err
 	return err
 }
 
+const commentScrollerJS = xhsVisibleJS + xhsProbeFeedMatchJS + `
+		const root = uniqueDetailRoot();
+		const commentsEl = root && root.querySelector(".comments-el");
+		const container = root && root.querySelector(".comments-container");
+		const cc = commentsEl && container && commentsEl.contains(container) ? container : commentsEl || container;
+		let node = cc || (root && (root.querySelector(".note-scroller") || root.querySelector(".note-container")));
+		let scroller = null;
+		while (node) {
+			const style = getComputedStyle(node);
+			if (node.scrollHeight > node.clientHeight && (style.overflowY === "auto" || style.overflowY === "scroll")) {
+				if (!scroller) scroller = node;
+				if (node.scrollTop < node.scrollHeight - node.clientHeight) {
+					scroller = node;
+					break;
+				}
+			}
+			if (node === root) break;
+			node = node.parentElement;
+		}
+`
+
 // scrollNoteScrollerMoved 单次 Eval 滚动评论容器并返回是否发生滚动（moved）。
 // 对齐 pre 的单次 Eval（容器查找+祖先遍历+读取 before+scrollBy 一次完成），
 // 候选扩展 .comments-container/.note-container 以兼容 AI 搜索模式。
 func scrollNoteScrollerMoved(ctx context.Context, page *hrod.Page, delta float64) (bool, error) {
-	result, err := evalQuick(ctx, page, `(delta) => {
-		const candidates = [".note-scroller", ".comments-container", ".note-container"];
-		let scroller = null;
-		for (const selector of candidates) {
-			const el = document.querySelector(selector);
-			if (!el) continue;
-			let node = el;
-			while (node) {
-				const style = getComputedStyle(node);
-				const canScroll = node.scrollHeight > node.clientHeight &&
-					(style.overflowY === "auto" || style.overflowY === "scroll");
-				if (canScroll) { scroller = node; break; }
-				node = node.parentElement;
-			}
-			if (scroller) break;
-		}
+	result, err := evalQuick(ctx, page, `(delta) => {`+commentScrollerJS+`
 		if (!scroller) return JSON.stringify({found: false, moved: false});
 		const before = scroller.scrollTop;
 		scroller.scrollBy(0, delta);
@@ -1005,16 +1011,7 @@ func clickShowMoreButton(page *hrod.Page, button *showMoreButtonSnapshot) error 
 }
 
 func scrollToCommentsArea(ctx context.Context, page *hrod.Page) error {
-	_, err := evalQuick(ctx, page, `() => {
-		const cc = document.querySelector('.comments-container, .comments-el');
-		let scroller = cc;
-		while (scroller) {
-			const style = getComputedStyle(scroller);
-			const canScroll = scroller.scrollHeight > scroller.clientHeight &&
-				(style.overflowY === 'auto' || style.overflowY === 'scroll');
-			if (canScroll) break;
-			scroller = scroller.parentElement;
-		}
+	_, err := evalQuick(ctx, page, `() => {`+commentScrollerJS+`
 		if (cc && scroller) {
 			const top = cc.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
 			scroller.scrollTo(0, Math.max(0, top - 80));

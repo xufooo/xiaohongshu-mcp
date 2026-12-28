@@ -1130,6 +1130,55 @@ func TestDetailMediaStrictHTTPUpgrade(t *testing.T) {
 	}
 }
 
+func TestNestedCommentScroller(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "feed-1")
+	ctx := context.Background()
+	if _, err := page.Rod.Eval(`() => {
+		const parent = document.querySelector(".parent-comment");
+		const copy = parent.cloneNode(true);
+		copy.dataset.id = copy.querySelector(".comment-item").id = "parent-2";
+		parent.after(copy);
+		document.body.insertAdjacentHTML("afterbegin", '<div id="decoy" class="note-scroller" style="height:100px;overflow:auto"><div style="height:1000px"></div></div>');
+		document.querySelector(".comments-container").outerHTML = '<div id="outer"><div id="inner" style="height:100px;overflow:auto"><div style="height:1000px"><span class="total">共 7 条评论</span></div></div></div>';
+	}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ outer, inner, style string }{
+		{"comments-el", "comments-container", ""},
+		{"comments-el", "comments-container", "height:80px;overflow:auto"},
+		{"comments-container", "comments-el", "height:80px;overflow:auto"},
+	} {
+		t.Run(tc.outer+tc.style, func(t *testing.T) {
+			if _, err := page.Rod.Eval(`(a, b, style) => {
+				const outer = document.getElementById("outer"), inner = document.getElementById("inner");
+				outer.className = a;
+				inner.className = b;
+				outer.style.cssText = style;
+				outer.scrollTop = outer.scrollHeight;
+				inner.scrollTop = 0;
+			}`, tc.outer, tc.inner, tc.style); err != nil {
+				t.Fatal(err)
+			}
+			_, next, _, err := loadCommentsBatch(ctx, page, CommentLoadConfig{ScrollSpeed: "fast"}, &CommentCursor{FeedID: "feed-1"}, 1)
+			if err != nil || next == nil || next.Round != 1 {
+				t.Fatalf("cursor=%+v err=%v", next, err)
+			}
+			pos, err := page.Rod.Eval(`() => {
+				const inner = document.getElementById("inner");
+				const result = [inner.scrollTop, document.getElementById("decoy").scrollTop].join(",");
+				inner.scrollTop = inner.scrollHeight;
+				return result;
+			}`)
+			if err != nil || pos == nil || pos.Value.Str() != "160,0" {
+				t.Fatalf("scrollTop=%v err=%v", pos, err)
+			}
+			if moved, err := scrollNoteScrollerMoved(ctx, page, 150); err != nil || moved {
+				t.Fatalf("bottom: moved=%v err=%v", moved, err)
+			}
+		})
+	}
+}
+
 func TestExtractCommentsPageExecutesPaginationJS(t *testing.T) {
 	page := newOfficialURLCommentPagingPage(t, "feed-1")
 	if _, err := page.Rod.Eval(`() => {
