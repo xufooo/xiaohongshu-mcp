@@ -554,9 +554,21 @@ func waitFeedDetailVisibleWithMatcherPhase(
 func eligibleForSlowDetailRecovery(trace *detailWaitTrace, cause error) bool {
 	var failure *DetailVisibilityError
 	if trace == nil || !errors.As(cause, &failure) || failure.phase != "primary" ||
-		failure.probeTerminal != "transient_error" || failure.validSamples != 0 ||
+		failure.probeTerminal != "transient_error" ||
 		failure.probes == 0 || failure.probes != len(trace.Primary) || !trace.Primary[0].fullBudget {
 		return false
+	}
+	if failure.validSamples != 0 {
+		first := trace.Primary[0].StrictMatched
+		if failure.validSamples != 1 || failure.probes != 4 || trace.PrimaryExitReason != "wait_deadline" || first == nil || !*first {
+			return false
+		}
+		for i, sample := range trace.Primary[1:] {
+			if sample.StrictMatched != nil || !sample.localDeadline || sample.fullBudget != (i < 2) {
+				return false
+			}
+		}
+		return true
 	}
 	for i, sample := range trace.Primary {
 		if !sample.localDeadline || !sample.fullBudget && i != len(trace.Primary)-1 {

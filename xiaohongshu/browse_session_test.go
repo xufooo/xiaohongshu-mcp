@@ -3896,6 +3896,97 @@ func TestCardConfirmationClock(t *testing.T) {
 	}
 }
 
+func TestSlowCardRecoveryAfterFirstMatch(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		slow     bool
+		recovery int
+		min, max time.Duration
+	}{
+		{"pair", true, 2, 27300, 27500},
+		{"single", true, 2, 28300, 28500},
+		{"wrong second", true, 2, 27300, 27500},
+		{"blocked", true, 2, 29300, 29500},
+		{"wrong first", false, 1, 18000, 18000},
+		{"late match", false, 1, 18000, 18000},
+		{"mixed", false, 1, 18000, 18000},
+		{"masked CDP error", false, 1, 18000, 18000},
+		{"disabled", false, 1, 18000, 18000},
+		{"reserve", false, 1, 18000, 18000},
+		{"page limit", true, 1, 20000, 20000},
+		{"parent cancel", true, 1, 17000, 17000},
+		{"page cancel", true, 1, 17000, 17000},
+		{"fatal", true, 1, 22000, 22000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match := runtimeFeedDetailResponse(t, "", true, 1, 1)
+			wrong := runtimeFeedDetailResponse(t, "", false, 1, 1)
+			client := &currentPageURLCDPClient{
+				runtimeResponses: [][]byte{match, nil, nil, nil, match, match},
+				runtimeDelays:    []time.Duration{310 * ms, 20000 * ms, 20000 * ms, 20000 * ms, 6000 * ms, 6000 * ms},
+			}
+			session := newCurrentPageURLSession(t, client)
+			synctest.Test(t, func(t *testing.T) {
+				parent, pageBudget := 120*time.Second, 60*time.Second
+				var wantErr error
+				switch tc.name {
+				case "single":
+					client.runtimeDelays[5] = 20 * time.Second
+				case "wrong second":
+					client.runtimeResponses[5] = wrong
+				case "blocked":
+					client.runtimeDelays[4], client.runtimeDelays[5] = 20*time.Second, 20*time.Second
+				case "wrong first":
+					client.runtimeResponses[0] = wrong
+				case "late match":
+					client.runtimeResponses[0], client.runtimeResponses[1] = nil, match
+					client.runtimeDelays[0], client.runtimeDelays[1] = 20*time.Second, 310*ms
+				case "mixed":
+					client.runtimeResponses[1], client.runtimeDelays[1] = wrong, 4900*ms
+				case "masked CDP error":
+					client.runtimeDeadlineIndex, client.runtimeDeadlineErr = 2, errors.New("CDP failure")
+				case "reserve":
+					parent = 93 * time.Second
+				case "page limit":
+					pageBudget = 20 * time.Second
+				case "fatal":
+					client.runtimeDelays[4] = 20 * time.Second
+					client.runtimeDeadlineIndex, client.runtimeDeadlineErr = 4, ErrFatalRendererError
+					wantErr = ErrFatalRendererError
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), parent)
+				defer cancel()
+				pageCtx, closePage := context.WithTimeout(t.Context(), pageBudget)
+				defer closePage()
+				if tc.name == "parent cancel" {
+					time.AfterFunc(17*time.Second, cancel)
+					wantErr = context.Canceled
+				} else if tc.name == "page cancel" {
+					time.AfterFunc(17*time.Second, closePage)
+					wantErr = context.Canceled
+				}
+				var trace detailWaitTrace
+				ctx = context.WithValue(ctx, detailWaitTraceKey{}, &trace)
+				a := NewNoteOpenActionWithState(session.page.Context(pageCtx), nil)
+				a.slowCardRecovery = tc.name != "disabled"
+				clicks := 0
+				start := time.Now()
+				err := a.openCard(ctx, &evalTimeoutCounter{}, "feed-1", func(context.Context, *hrod.Page, *evalTimeoutCounter, string) (func() error, error) {
+					return func() error { clicks++; return nil }, nil
+				})
+				elapsed := time.Since(start)
+				ok := tc.name == "pair"
+				if clicks != 1 || (err == nil) != ok || (a.recoveryErr != nil) != ok || wantErr != nil && !errors.Is(err, wantErr) ||
+					trace.PrimaryExitReason != "wait_deadline" || len(trace.Primary) != 4 || len(trace.Recovery) != tc.recovery ||
+					trace.Recovery[0].slow != tc.slow || client.runtimeCall != 4+tc.recovery || elapsed < tc.min*ms || elapsed > tc.max*ms {
+					t.Fatalf("clicks=%d calls=%d elapsed=%v err=%v trace=%+v", clicks, client.runtimeCall, elapsed, err, trace)
+				}
+			})
+		})
+	}
+}
+
 func TestSlowCardRecovery(t *testing.T) {
 	const second = time.Second
 	for _, tc := range []struct {
