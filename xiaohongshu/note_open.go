@@ -26,10 +26,10 @@ func NewNoteOpenActionWithState(page *hrod.Page, state *ActionStateStore) *NoteO
 }
 
 func (a *NoteOpenAction) OpenFromCards(ctx context.Context, counter *evalTimeoutCounter, feedID, xsecToken string) error {
-	return a.openCard(ctx, counter, feedID, prepareCardClick)
+	return a.openCard(ctx, counter, feedID, a.prepareCardClick)
 }
 
-func prepareCardClick(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) (func() error, error) {
+func (a *NoteOpenAction) prepareCardClick(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string) (func() error, error) {
 	anchor, err := findFeedCardAnchor(ctx, page, counter, feedID)
 	if err != nil {
 		return nil, fmt.Errorf("点击前查找目标卡片失败: %w", err)
@@ -64,6 +64,9 @@ func prepareCardClick(ctx context.Context, page *hrod.Page, counter *evalTimeout
 	// 但点击交给元素级点击：rod 在点击当刻重新读取元素盒子，不再按坐标点。
 	if err := validateFeedCardClickPoint(anchor); err != nil {
 		return nil, fmt.Errorf("点击前目标 anchor 校验失败: %w", err)
+	}
+	if a.slowCardRecovery {
+		return anchor.ClickNoScroll, nil
 	}
 	return func() error { return anchor.Click(proto.InputMouseButtonLeft, 1) }, nil
 }
@@ -560,11 +563,11 @@ func eligibleForSlowDetailRecovery(trace *detailWaitTrace, cause error) bool {
 	}
 	if failure.validSamples != 0 {
 		first := trace.Primary[0].StrictMatched
-		if failure.validSamples != 1 || failure.probes != 4 || trace.PrimaryExitReason != "wait_deadline" || first == nil || !*first {
+		if failure.validSamples != 1 || failure.probes < 3 || failure.probes > 4 || trace.PrimaryExitReason != "wait_deadline" || first == nil || !*first {
 			return false
 		}
 		for i, sample := range trace.Primary[1:] {
-			if sample.StrictMatched != nil || !sample.localDeadline || sample.fullBudget != (i < 2) {
+			if sample.StrictMatched != nil || !sample.localDeadline || sample.fullBudget != (i < failure.probes-2) {
 				return false
 			}
 		}

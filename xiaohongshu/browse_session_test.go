@@ -3811,7 +3811,7 @@ func TestCardConfirmationClock(t *testing.T) {
 						defer cancelParent()
 					}
 					if name == "ordinary" || name == "parent ordinary" {
-						client.runtimeResponses[0], client.runtimeDelays[0] = match, 4900*ms
+						client.runtimeResponses[0], client.runtimeDelays[0] = runtimeFeedDetailResponse(t, "", false, 1, 1), 4900*ms
 					}
 					if name == "slow" {
 						var cancelPage context.CancelFunc
@@ -4026,7 +4026,8 @@ func TestSlowCardRecovery(t *testing.T) {
 	}{
 		{"slow pair", true, 120, nil, 6, 6, false, true, 5, 0},
 		{"ordinary", false, 120, nil, 6, 6, false, false, 4, 18},
-		{"primary match", true, 120, nil, 6, 6, false, false, 4, 18},
+		{"primary match", true, 120, nil, 6, 6, false, true, 5, 0},
+		{"primary match wrong", true, 120, nil, 6, 6, true, false, 5, 0},
 		{"parent cancel", true, 120, nil, 6, 6, false, false, 4, 17},
 		{"page limit", true, 120, nil, 6, 6, false, false, 4, 20},
 		{"reserve", true, 93, nil, 6, 6, false, false, 4, 18},
@@ -4050,7 +4051,7 @@ func TestSlowCardRecovery(t *testing.T) {
 				runtimeDelays:      []time.Duration{20 * second, 20 * second, 20 * second, tc.first * second, tc.last * second},
 				runtimeDeadlineErr: tc.raw,
 			}
-			if tc.name == "primary match" {
+			if tc.name == "primary match" || tc.name == "primary match wrong" {
 				client.runtimeDelays[0] = 4900 * time.Millisecond
 				client.runtimeResponses[0] = match
 			}
@@ -4104,7 +4105,7 @@ func TestSlowCardRecovery(t *testing.T) {
 				base := tc.elapsed * second
 				var gaps time.Duration
 				switch tc.name {
-				case "slow pair", "wrong second":
+				case "slow pair", "wrong second", "primary match", "primary match wrong":
 					base, gaps = 27*second, 1
 				case "blocked", "late wrong":
 					gaps = 1
@@ -4349,6 +4350,12 @@ func TestNoteOpenCentersAnchorAfterWheelMakesNoProgress(t *testing.T) {
 		content.appendChild(section);
 		scroller.appendChild(content);
 		document.body.appendChild(scroller);
+		state.rectReads = 0;
+		const readRect = scroller.getBoundingClientRect.bind(scroller);
+		scroller.getBoundingClientRect = () => {
+			state.rectReads++;
+			return readRect();
+		};
 		window.__noteOpenScrollFallback = state;
 	}`, feedID); err != nil {
 		t.Fatalf("安装滚动回退夹具失败: %v", err)
@@ -4360,6 +4367,7 @@ func TestNoteOpenCentersAnchorAfterWheelMakesNoProgress(t *testing.T) {
 	}
 
 	type scrollFallbackState struct {
+		RectReads   int     `json:"rectReads"`
 		NativeCalls int     `json:"nativeCalls"`
 		WheelEvents int     `json:"wheelEvents"`
 		ScrollTop   float64 `json:"scrollTop"`
@@ -4397,12 +4405,25 @@ func TestNoteOpenCentersAnchorAfterWheelMakesNoProgress(t *testing.T) {
 	if err := validateFeedCardClickPoint(anchor); err != nil {
 		t.Fatalf("无遮挡时中心点应命中目标 anchor: %v", err)
 	}
+	control := readState()
 	if err := anchor.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		t.Fatalf("无遮挡时单击目标 anchor 失败: %v", err)
 	}
 	state = readState()
-	if state.Clicks != 1 {
-		t.Fatalf("无遮挡成功路径应且仅应单击一次: %+v", state)
+	if state.Clicks != 1 || state.RectReads <= control.RectReads {
+		t.Fatalf("普通点击应探测滚动容器并单击一次: before=%+v after=%+v", control, state)
+	}
+	op := &NoteOpenAction{slowCardRecovery: true}
+	click, err := op.prepareCardClick(context.Background(), page, counter, feedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := readState()
+	if err := click(); err != nil {
+		t.Fatal(err)
+	}
+	if after := readState(); before.Clicks != 1 || after.Clicks != 2 || after.RectReads != before.RectReads || after.NativeCalls != before.NativeCalls || after.WheelEvents != before.WheelEvents {
+		t.Fatalf("低资源模式应只点击一次且不再滚动: before=%+v after=%+v", before, after)
 	}
 }
 
