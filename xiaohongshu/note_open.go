@@ -809,6 +809,15 @@ func (e *DetailVisibilityError) Diagnostic() string {
 		last := e.lastValid
 		lastSample = fmt.Sprintf("last_valid_sample=present last_valid_url_matched=%s last_valid_visible_count=%s last_valid_root_matched=%s last_valid_state_matched=%s last_reject=%s media_mismatch=%s",
 			boolCategory(last.URLMatched), countCategory(last.VisibleDetailCount), boolCategory(last.VisibleMatchedDetailCount == 1), boolCategory(last.StateMatched), detailRejectCategory(last.Reject), detailMediaMismatchCategory(last.MediaMismatch))
+		if last.Reject == "desc" {
+			reason := last.DescMismatch
+			switch reason {
+			case "dom_empty", "plain_mismatch", "topic_source", "topic_links", "topic_range", "topic_boundary", "topic_rebuild":
+			default:
+				reason = "unknown"
+			}
+			lastSample += " desc_mismatch=" + reason
+		}
 	}
 	return fmt.Sprintf("%sprobe_terminal=%s probe_error=%s probes=%d valid_samples=%d url_matched=%s visible_detail_count=%s visible_matched_detail_count=%s state_matched=%s %s",
 		phase, e.probeTerminal, e.probeError, e.probes, e.validSamples, e.urlMatched, e.visibleDetailCount, e.visibleMatchedDetailCount, e.stateMatched, lastSample)

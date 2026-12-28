@@ -164,27 +164,32 @@ const xhsProbeFeedMatchJS = `
 				} catch (_) {}
 				return out;
 			};
+			let detailDescMismatch;
+			const rejectDesc = (reason) => {
+				detailDescMismatch = reason;
+				return rejectDetail("desc");
+			};
 			const topicDescMatches = (root, stateDesc, rootDesc) => {
-				if (!stateDesc.endsWith("[话题]#")) return false;
+				if (!stateDesc.endsWith("[话题]#")) return rejectDesc("plain_mismatch");
 				const desc = root.querySelector("#detail-desc");
-				if (!desc || cleanText(desc.innerText) !== rootDesc) return false;
+				if (!desc || cleanText(desc.innerText) !== rootDesc) return rejectDesc("topic_source");
 				const links = Array.from(desc.querySelectorAll("a.tag"));
 				if (!links.length || links.some((a) =>
 					!visibleWithSize(a, 0) ||
 					a.closest(".comments-container, .comments-el, .parent-comment, .comment-item")
-				)) return false;
+				)) return rejectDesc("topic_links");
 				const tags = links.map((a) => cleanText(a.innerText));
-				if (!tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag))) return false;
+				if (!tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag))) return rejectDesc("topic_links");
 				const topicText = tags.join(" ");
 				const range = desc.ownerDocument.createRange();
 				range.setStart(links[0], 0);
 				range.setEnd(desc, desc.childNodes.length);
-				if (cleanText(range.toString()) !== topicText) return false;
+				if (cleanText(range.toString()) !== topicText) return rejectDesc("topic_range");
 				const markedTopics = tags.map((tag) => tag + "[话题]#").join(" ");
-				if (rootDesc === topicText) return markedTopics === stateDesc;
-				if (!rootDesc.endsWith(" " + topicText)) return false;
+				if (rootDesc === topicText) return markedTopics === stateDesc || rejectDesc("topic_rebuild");
+				if (!rootDesc.endsWith(" " + topicText)) return rejectDesc("topic_boundary");
 				const prefix = rootDesc.slice(0, -topicText.length);
-				return prefix + markedTopics === stateDesc;
+				return prefix + markedTopics === stateDesc || rejectDesc("topic_rebuild");
 			};
 			const detailRootContentMatched = (fid) => {
 				if (!fid) return rejectDetail("active_id");
@@ -214,8 +219,8 @@ const xhsProbeFeedMatchJS = `
 					const stateDesc = cleanText(unwrapActiveValue(note.desc ?? note.description ?? note.content ?? ""));
 					if (stateDesc) {
 						const rootDesc = rootTextBySelectors(root, ["#detail-desc", ".note-content .desc", ".note-text"]);
-						if (!rootDesc) return rejectDetail("desc");
-						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return rejectDetail("desc");
+						if (!rootDesc) return rejectDesc("dom_empty");
+						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return false;
 					}
 					const stateImages = stateImageUrlsOf(note);
 					if (stateImages.length > 0) {
@@ -349,6 +354,7 @@ type currentFeedDetailProbe struct {
 	VisibleMatchedDetailCount int    `json:"visible_matched_detail_count"`
 	StateMatched              bool   `json:"state_matched"`
 	Reject                    string `json:"reject"`
+	DescMismatch              string `json:"desc_mismatch"`
 	MediaMismatch             string `json:"media_mismatch"`
 }
 
@@ -376,6 +382,7 @@ func probeCurrentFeedDetail(ctx context.Context, page *hrod.Page, feedID string)
 				visible_matched_detail_count: matched ? 1 : 0,
 				state_matched: hasState,
 				reject: detailRejectReason,
+				desc_mismatch: detailDescMismatch,
 				media_mismatch: detailMediaMismatch,
 		});
 	}`

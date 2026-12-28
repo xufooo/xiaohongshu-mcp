@@ -1414,6 +1414,20 @@ func TestExtractCommentsPageOfficialURLCoverage(t *testing.T) {
 	if _, err := extractCommentsPageWithProgressFromDOM(context.Background(), page, "other-feed"); !errors.Is(err, ErrDetailIdentityConflict) {
 		t.Fatalf("内容相同但 URL 未绑定时必须身份冲突: %v", err)
 	}
+	checkDesc := func(reason string) {
+		t.Helper()
+		probe, err := probeCurrentFeedDetail(context.Background(), page, "feed-1")
+		if err != nil || strictFeedDetailMatched(probe, "feed-1") != (reason == "") || probe.DescMismatch != reason || reason != "" && probe.Reject != "desc" {
+			t.Fatalf("正文分类应为 %q: %+v err=%v", reason, probe, err)
+		}
+	}
+	checkDesc("")
+	mutate(`__pickVisible("#detail-desc").textContent = "";`)
+	checkDesc("dom_empty")
+	mutate(`__pickVisible(".note-detail-mask").querySelector("#detail-desc").textContent = "state description text";`)
+	checkDesc("")
+	mutate(`__pickVisible("#detail-desc").textContent = "different";`)
+	checkDesc("plain_mismatch")
 	mutate(`__pickVisible("#detail-title").textContent = "Stale Other Title";
 	__pickVisible('.note-content a[href*="/user/profile/"]').href = "/user/profile/other-user";
 	__pickVisible("#detail-desc").textContent = "foreign description";

@@ -3384,6 +3384,7 @@ func TestDetailVisibilityWaitDiagnosticPreservesPhaseAndLastSample(t *testing.T)
 		VisibleMatchedDetailCount: 0,
 		StateMatched:              true,
 		Reject:                    "media",
+		DescMismatch:              "dom_empty",
 		MediaMismatch:             "scheme_only",
 	}
 	primaryErr := newDetailVisibilityWaitError("primary", "transient_error", errCurrentDetailEvalTimeout, 3, 2, &sample)
@@ -3404,6 +3405,17 @@ func TestDetailVisibilityWaitDiagnosticPreservesPhaseAndLastSample(t *testing.T)
 		t.Fatalf("恢复错误类型 = %T", recoveryErr)
 	}
 	recoveryDiagnostic := recovery.Diagnostic()
+	if strings.Contains(diagnostic+recoveryDiagnostic, "desc_mismatch=") {
+		t.Fatal("非正文拒绝或无样本不得输出正文分类")
+	}
+	sample.Reject = "desc"
+	for _, reason := range []string{"", "private text"} {
+		sample.DescMismatch = reason
+		got := newDetailVisibilityWaitError("recovery", "unmatched", nil, 1, 1, &sample).(*DetailVisibilityError).Diagnostic()
+		if !strings.Contains(got, "desc_mismatch=unknown") || strings.Contains(got, "private text") {
+			t.Fatal("缺失或非法正文分类必须脱敏")
+		}
+	}
 	for _, expected := range []string{"phase=recovery", "valid_samples=0", "last_valid_sample=none"} {
 		if !strings.Contains(recoveryDiagnostic, expected) {
 			t.Fatalf("无样本诊断缺少 %q: %q", expected, recoveryDiagnostic)
@@ -3908,6 +3920,7 @@ func TestSlowCardRecoveryAfterFirstMatch(t *testing.T) {
 		{"single", true, 2, 28300, 28500},
 		{"wrong second", true, 2, 27300, 27500},
 		{"blocked", true, 2, 29300, 29500},
+		{"desc", true, 1, 21000, 21000},
 		{"wrong first", false, 1, 18000, 18000},
 		{"late match", false, 1, 18000, 18000},
 		{"mixed", false, 1, 18000, 18000},
@@ -3937,6 +3950,9 @@ func TestSlowCardRecoveryAfterFirstMatch(t *testing.T) {
 					client.runtimeResponses[5] = wrong
 				case "blocked":
 					client.runtimeDelays[4], client.runtimeDelays[5] = 20*time.Second, 20*time.Second
+				case "desc":
+					value := `{"url_matched":true,"visible_detail_count":1,"visible_matched_detail_count":0,"state_matched":true,"reject":"desc","desc_mismatch":"plain_mismatch"}`
+					client.runtimeResponses[4] = []byte(`{"result":{"type":"string","value":` + strconv.Quote(value) + `}}`)
 				case "wrong first":
 					client.runtimeResponses[0] = wrong
 				case "late match":
@@ -3977,6 +3993,13 @@ func TestSlowCardRecoveryAfterFirstMatch(t *testing.T) {
 				})
 				elapsed := time.Since(start)
 				ok := tc.name == "pair"
+				if tc.name == "desc" {
+					var primary, recovery *DetailVisibilityError
+					if trace.RecoveryExitReason != "stop_unmatched" || !errors.As(err, &primary) || !errors.As(a.recoveryProbeErr, &recovery) ||
+						strings.Contains(primary.Diagnostic(), "desc_mismatch=") || recovery.phase != "recovery" || !strings.Contains(recovery.Diagnostic(), "desc_mismatch=plain_mismatch") {
+						t.Fatal("正文拒绝必须只归属恢复样本")
+					}
+				}
 				if clicks != 1 || (err == nil) != ok || (a.recoveryErr != nil) != ok || wantErr != nil && !errors.Is(err, wantErr) ||
 					trace.PrimaryExitReason != "wait_deadline" || len(trace.Primary) != 4 || len(trace.Recovery) != tc.recovery ||
 					trace.Recovery[0].slow != tc.slow || client.runtimeCall != 4+tc.recovery || elapsed < tc.min*ms || elapsed > tc.max*ms {
