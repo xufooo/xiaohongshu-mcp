@@ -180,12 +180,27 @@ const xhsProbeFeedMatchJS = `
 				)) return rejectDesc("topic_links");
 				const tags = links.map((a) => cleanText(a.innerText));
 				if (!tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag))) return rejectDesc("topic_links");
-				const topicText = tags.join(" ");
+				let topicText = tags.join(" ");
 				const range = desc.ownerDocument.createRange();
 				range.setStart(links[0], 0);
 				range.setEnd(desc, desc.childNodes.length);
-				if (cleanText(range.toString()) !== topicText) return rejectDesc("topic_range");
-				const markedTopics = tags.map((tag) => tag + "[话题]#").join(" ");
+				const tail = cleanText(range.toString());
+				if (tail !== topicText) {
+					if (!tail.includes(" #") || tail.replace(/ #/g, "#") !== tags.join("")) return rejectDesc("topic_range");
+					let mixed = "";
+					for (const [i, link] of links.entries()) {
+						if (link.textContent !== tags[i]) return rejectDesc("topic_range");
+						range.setStartAfter(link);
+						if (i + 1 < links.length) range.setEndBefore(links[i + 1]);
+						else range.setEnd(desc, desc.childNodes.length);
+						const gap = range.cloneContents();
+						if (gap.textContent.trim() || gap.querySelector(":not(span)")) return rejectDesc("topic_range");
+						mixed += tags[i] + (gap.textContent && i + 1 < links.length ? " " : "");
+					}
+					if (tail !== mixed) return rejectDesc("topic_range");
+					topicText = mixed;
+				}
+				const markedTopics = topicText.replace(/#[^#\s]+/gu, "$&[话题]#");
 				if (rootDesc === topicText) return markedTopics === stateDesc || rejectDesc("topic_rebuild");
 				if (!rootDesc.endsWith(" " + topicText)) return rejectDesc("topic_boundary");
 				const prefix = rootDesc.slice(0, -topicText.length);

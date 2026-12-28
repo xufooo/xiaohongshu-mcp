@@ -965,8 +965,11 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		extraText    string
 		hiddenIndex  int
 		commentIndex int
+		adjacent     bool
 		want         bool
 	}{
+		{name: "混合话题间隔", stateDesc: "正文 #甲[话题]##乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, adjacent: true, want: true},
+		{name: "混合话题间隔与状态不符", stateDesc: "正文 #甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, adjacent: true},
 		{name: "十个话题及多种空白", stateDesc: strings.Join([]string{"#话题一[话题]#", "#话题二[话题]#", "#话题三[话题]#", "#话题四[话题]#", "#话题五[话题]#", "#话题六[话题]#", "#话题七[话题]#", "#话题八[话题]#", "#话题九[话题]#", "#话题十[话题]#"}, "\n	  "), tags: tenTopics, hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "混合正文末尾话题", stateDesc: "正文 #甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "三段正文和九个话题", stateDesc: "第一段正文\n第二段正文\n第三段正文 " + topicDescription(nineTopics), tags: nineTopics, prefixText: "第一段正文\n第二段正文\n第三段正文 ", hiddenIndex: -1, commentIndex: -1, want: true},
@@ -1028,7 +1031,7 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 					} else {
 						desc.appendChild(link);
 					}
-					if (i + 1 < tags.length) desc.appendChild(document.createTextNode(" "));
+					if (i + 1 < tags.length && (i !== 0 || !` + strconv.FormatBool(tt.adjacent) + `)) desc.appendChild(document.createTextNode(" "));
 				}
 				desc.appendChild(document.createTextNode(` + string(extraJSON) + `));
 				window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.desc = ` + string(stateJSON) + `;
