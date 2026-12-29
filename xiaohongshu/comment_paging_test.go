@@ -1789,6 +1789,15 @@ func TestInitialEmptyParentDeliveredAfterHydration(t *testing.T) {
 			if (hasBodyImage(item, "valid")) throw new Error(kind);
 			item.innerHTML = '<span class="note-text"><img></span>';
 			if (!hasBodyImage(item, "valid") || hasBodyImage(item, " ") || hasBodyImage(item, "idx_1")) throw new Error(kind);
+			const body = '<div class="content"><span class="note-text"></span></div>';
+			const picture = '<div class="comment-picture"><div class="img-box"><img></div></div>';
+			item.innerHTML = body + picture;
+			if (!hasBodyImage(item, "valid") || hasBodyImage(item, " ") || hasBodyImage(item, "idx_1")) throw new Error(kind);
+			for (const html of [body + '<div></div>' + picture, body + picture.replace('img-box', 'img-box avatar'),
+				body + picture.replace('img-box', 'icon'), '<div class="comment-item-sub">' + body + picture + '</div>']) {
+				item.innerHTML = html;
+				if (hasBodyImage(item, "valid")) throw new Error(kind + html);
+			}
 		}
 		const parent = document.querySelector("#parent-1");
 		parent.querySelector(".content").remove();

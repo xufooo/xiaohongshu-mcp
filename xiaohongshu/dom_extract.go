@@ -94,6 +94,12 @@ const domReplyJS = `
 			for (const img of body.querySelectorAll("img")) {
 				if (img.closest(imageSkip) === item) return true;
 			}
+			const picture = body.nextElementSibling;
+			if (picture?.matches(".comment-picture")) {
+				for (const img of picture.querySelectorAll(":scope > .img-box > img")) {
+					if (img.closest(imageSkip) === item) return true;
+				}
+			}
 		}
 		return false;
 	};
