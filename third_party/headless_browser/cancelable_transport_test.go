@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -509,7 +510,12 @@ func TestCancelableWebSocketHandshakeCancellationClosesNon101BodyRead(t *testing
 			return
 		}
 		close(responseSent)
-		peerCloseObserved <- readPeerCloseWithWatchdog(conn)
+		err = readPeerCloseWithWatchdog(conn)
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "read" && errors.Is(opErr.Err, syscall.ECONNRESET) {
+			err = nil
+		}
+		peerCloseObserved <- err
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	connectResults, connectDone := startCancelableWebSocketConnect(ctx, "ws://"+listener.Addr().String()+"/devtools/browser/test")
