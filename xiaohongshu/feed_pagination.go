@@ -193,26 +193,40 @@ func loadFeedBatchWithOps(ctx context.Context, cursor *FeedCursor, maxItems int,
 	return batch, true, nil
 }
 
-const searchWheelJS = `(selector) => {
+const searchWheelJS = `(selector) => {` + xhsVisibleJS + `
 	const host = el => {
 		for (; el && el !== document.scrollingElement; el = el.parentElement) {
 			if (el.scrollHeight > el.clientHeight + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) return el;
 		}
 	};
-	let nested = false;
-	for (const card of document.querySelectorAll(selector)) {
-		if (card.dataset.modelType !== 'note' || !card.getClientRects().length) continue;
+	const boxes = new Set();
+	const cards = Array.from(document.querySelectorAll(selector)).filter(card => {
+		if (!visibleWithSize(card, 0)) return false;
+		if (typeof card.checkVisibility === 'function') return true;
+		if (getComputedStyle(card).visibility !== 'visible') return false;
+		for (let node = card; node; node = node.parentElement) {
+			if (Number(getComputedStyle(node).opacity) === 0) return false;
+		}
+		return true;
+	});
+	const marked = cards.filter(card => card.dataset.modelType === 'note');
+	for (const card of marked.length ? marked : cards.filter(card => !card.dataset.modelType)) {
 		const box = host(card.parentElement);
-		if (!box) continue;
-		nested = true;
-		const r = card.getBoundingClientRect(), b = box.getBoundingClientRect();
-		const l = Math.max(0,r.left,b.left), t = Math.max(0,r.top,b.top);
-		const w = Math.min(innerWidth,r.right,b.right)-l, h = Math.min(innerHeight,r.bottom,b.bottom)-t;
-		if (w < 8 || h < 8) continue;
-		const x = l+w/2, y = t+h/2, hit = document.elementFromPoint(x,y);
-		if (card.contains(hit) && host(hit) === box) return {x,y,top:box.scrollTop,dy:Math.min(700,box.scrollHeight-box.clientHeight-box.scrollTop)};
+		if (box) boxes.add(box);
 	}
-	return {fallback:!nested};
+	if (!boxes.size) return {fallback:document.scrollingElement.scrollHeight > innerHeight+1};
+	if (boxes.size !== 1) return {fallback:false};
+	const [box] = boxes, b = box.getBoundingClientRect();
+	const l = Math.max(0,b.left), t = Math.max(0,b.top);
+	const w = Math.min(innerWidth,b.right)-l, h = Math.min(innerHeight,b.bottom)-t;
+	if (w < 8 || h < 8) return {fallback:false};
+	for (const fy of [0.6,0.85,0.3,0.95,0.2]) {
+		for (const fx of [0.5,0.25,0.75,0.1,0.94]) {
+			const x = l+w*fx, y = t+h*fy;
+			if (host(document.elementFromPoint(x,y)) === box) return {x,y,top:box.scrollTop,dy:Math.min(700,box.scrollHeight-box.clientHeight-box.scrollTop)};
+		}
+	}
+	return {fallback:false};
 }`
 
 func LoadFeedBatch(ctx context.Context, page *hrod.Page, kind FeedPageKind, cursor *FeedCursor, maxItems int, collect func() ([]Feed, error)) ([]Feed, *FeedCursor, bool, error) {

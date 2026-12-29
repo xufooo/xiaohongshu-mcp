@@ -9,6 +9,57 @@ import (
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 )
 
+func TestSearchWheelPrefersMarkedNotes(t *testing.T) {
+	page := navigateFixturePage(t)
+	for _, nested := range []bool{true, false} {
+		style := ""
+		if nested {
+			style = "height:200px;overflow:auto"
+		}
+		if err := page.Rod.SetDocumentContent(`<style>body{margin:0}section{height:4000px}</style>
+<aside style="position:fixed;right:0;width:100px;height:200px;overflow:auto"><section class="note-item"></section>
+<section class="note-item" data-model-type="note" hidden></section>
+<section class="note-item" data-model-type="note" style="visibility:hidden"></section>
+<section class="note-item" data-model-type="note" style="opacity:0"></section>
+<div style="opacity:0"><section class="note-item" data-model-type="note"></section></div></aside>
+<main style="width:200px;` + style + `"><section class="note-item" data-model-type="note"></section></main>`); err != nil {
+			t.Fatal(err)
+		}
+		v, err := evalJSNoCounter(page.Rod.GetContext(), page, searchWheelJS, SelectorFeedCard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nested {
+			if v.Value.Get("dy").Num() != 700 || v.Value.Get("x").Num() >= 200 {
+				t.Fatalf("wrong marked host: %v", v)
+			}
+		} else if !v.Value.Get("fallback").Bool() {
+			t.Fatalf("expected document scroll: %v", v)
+		}
+	}
+}
+
+func TestSearchWheelAboveUnmarkedCards(t *testing.T) {
+	page := navigateFixturePageWithConfig(t, humanize.DefaultConfig())
+	if err := page.Rod.SetDocumentContent(`<style>body{margin:0}#outer{height:459px;overflow:auto}#answer{width:65%;height:327px;overflow:auto}</style>
+<main id="outer"><div id="answer"><div style="height:1991px"></div></div><div style="height:187px"></div></main>
+<script>document.getElementById('outer').insertAdjacentHTML('beforeend','<section class="note-item" style="height:100px"></section>'.repeat(22))</script>`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := page.Rod.GetContext()
+	v, err := evalJSNoCounter(ctx, page, searchWheelJS, SelectorFeedCard)
+	if err != nil || v.Value.Get("dy").Num() != 700 {
+		t.Fatalf("missing outer target: %v %v", v, err)
+	}
+	if err := page.Actor().Mouse.WheelAt(v.Value.Get("x").Num(), v.Value.Get("y").Num(), 700); err != nil {
+		t.Fatal(err)
+	}
+	v, err = page.Rod.Eval(`() => document.getElementById('outer').scrollTop > 0 && document.getElementById('answer').scrollTop === 0`)
+	if err != nil || !v.Value.Bool() {
+		t.Fatalf("wrong scroll host: %v %v", v, err)
+	}
+}
+
 func TestSearchWheelTargetsNestedResults(t *testing.T) {
 	page := navigateFixturePageWithConfig(t, humanize.DefaultConfig())
 	for _, height := range []int{2714, 2307} {
