@@ -966,8 +966,18 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		hiddenIndex  int
 		commentIndex int
 		adjacent     bool
+		mentions     bool
+		wrongAuthor  bool
 		want         bool
 	}{
+		{name: "非尾话题缺少边界", stateDesc: "正文#甲[话题]# 后", prefixText: "正文", tags: []string{"#甲"}, extraText: " 后", hiddenIndex: -1, commentIndex: -1},
+		{name: "正文提及不能冒充作者", stateDesc: "#甲[话题]# @甲 @乙", tags: []string{"#甲"}, mentions: true, wrongAuthor: true, hiddenIndex: -1, commentIndex: -1},
+		{name: "十话题后接正文和提及", stateDesc: topicDescription(tenTopics) + " 补充 @甲 @乙", tags: tenTopics, extraText: " 补充", mentions: true, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "正文中间话题", stateDesc: "前 #甲[话题]# 后", prefixText: "前 ", tags: []string{"#甲"}, extraText: " 后", hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "提及变化", stateDesc: "#甲[话题]# @甲 @丙", tags: []string{"#甲"}, mentions: true, hiddenIndex: -1, commentIndex: -1},
+		{name: "标记错位但去标记相同", stateDesc: "#甲后[话题]# 文", tags: []string{"#甲"}, extraText: "后 文", hiddenIndex: -1, commentIndex: -1},
+		{name: "非尾纯文本话题", stateDesc: "#甲[话题]# 后", tags: []string{}, extraText: "#甲 后", hiddenIndex: -1, commentIndex: -1},
+		{name: "非尾评论话题", stateDesc: "#甲[话题]# 后", tags: []string{"#甲"}, extraText: " 后", hiddenIndex: -1, commentIndex: 0},
 		{name: "混合话题间隔", stateDesc: "正文 #甲[话题]##乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, adjacent: true, want: true},
 		{name: "混合话题间隔与状态不符", stateDesc: "正文 #甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, adjacent: true},
 		{name: "十个话题及多种空白", stateDesc: strings.Join([]string{"#话题一[话题]#", "#话题二[话题]#", "#话题三[话题]#", "#话题四[话题]#", "#话题五[话题]#", "#话题六[话题]#", "#话题七[话题]#", "#话题八[话题]#", "#话题九[话题]#", "#话题十[话题]#"}, "\n	  "), tags: tenTopics, hiddenIndex: -1, commentIndex: -1, want: true},
@@ -1034,6 +1044,15 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 					if (i + 1 < tags.length && (i !== 0 || !` + strconv.FormatBool(tt.adjacent) + `)) desc.appendChild(document.createTextNode(" "));
 				}
 				desc.appendChild(document.createTextNode(` + string(extraJSON) + `));
+				root.querySelector(".note-content .author-wrapper a").href = ` + strconv.FormatBool(tt.wrongAuthor) + ` ? "/user/profile/other" : "/user/profile/user-1";
+				if (` + strconv.FormatBool(tt.mentions) + `) {
+					for (const name of ["@甲", "@乙"]) {
+						const mention = document.createElement("a");
+						mention.textContent = name;
+						mention.href = name === "@甲" ? "/user/profile/user-1" : "/user/profile/user-2";
+						desc.append(" ", mention);
+					}
+				}
 				window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.desc = ` + string(stateJSON) + `;
 			}`
 			if _, err := page.Rod.Eval(mutation); err != nil {

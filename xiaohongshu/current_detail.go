@@ -170,7 +170,8 @@ const xhsProbeFeedMatchJS = `
 				return rejectDetail("desc");
 			};
 			const topicDescMatches = (root, stateDesc, rootDesc) => {
-				if (!stateDesc.endsWith("[话题]#")) return rejectDesc("plain_mismatch");
+				const marker = "[话题]#";
+				if (!stateDesc.includes(marker)) return rejectDesc("plain_mismatch");
 				const desc = root.querySelector("#detail-desc");
 				if (!desc || cleanText(desc.innerText) !== rootDesc) return rejectDesc("topic_source");
 				const links = Array.from(desc.querySelectorAll("a.tag"));
@@ -180,6 +181,18 @@ const xhsProbeFeedMatchJS = `
 				)) return rejectDesc("topic_links");
 				const tags = links.map((a) => cleanText(a.innerText));
 				if (!tags.every((tag) => /^#[^#\s\[\]]+$/u.test(tag))) return rejectDesc("topic_links");
+				if (!stateDesc.endsWith(marker)) {
+					const parts = stateDesc.split(marker);
+					if (tags.some((tag, i) => {
+						const prefix = (parts[i] || "").slice(0, -tag.length);
+						return prefix && !/\s$/u.test(prefix);
+					})) return rejectDesc("topic_boundary");
+					if (parts.length !== links.length + 1 || cleanText(parts.join("")) !== rootDesc ||
+						links.some((a, i) => a.textContent !== tags[i])) return rejectDesc("plain_mismatch");
+					const clone = desc.cloneNode(true);
+					for (const a of clone.querySelectorAll("a.tag")) a.after(marker);
+					return cleanText(clone.textContent) === stateDesc || rejectDesc("plain_mismatch");
+				}
 				let topicText = tags.join(" ");
 				const range = desc.ownerDocument.createRange();
 				range.setStart(links[0], 0);
@@ -225,7 +238,7 @@ const xhsProbeFeedMatchJS = `
 					let authorOk = false;
 					try {
 						const zone = root;
-						const links = Array.from(zone.querySelectorAll('a[href*="/user/profile/"]')).filter((a) => !a.closest(".comments-container, .comments-el, .parent-comment, .comment-item"));
+						const links = Array.from(zone.querySelectorAll('a[href*="/user/profile/"]')).filter((a) => !a.closest("#detail-desc, .note-content .desc, .note-text, .comments-container, .comments-el, .parent-comment, .comment-item"));
 						for (const a of links) {
 							if (userIdFromProfileHref(a.href) === stateUserId) { authorOk = true; break; }
 						}
