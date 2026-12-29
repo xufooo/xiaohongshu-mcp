@@ -23,6 +23,11 @@ import (
 
 func navigateFixturePage(t *testing.T) *hrod.Page {
 	t.Helper()
+	return navigateFixturePageWithConfig(t, humanize.Config{})
+}
+
+func navigateFixturePageWithConfig(t *testing.T, cfg humanize.Config) *hrod.Page {
+	t.Helper()
 	bin := os.Getenv("ROD_BROWSER_BIN")
 	if bin == "" {
 		var ok bool
@@ -50,7 +55,7 @@ func navigateFixturePage(t *testing.T) *hrod.Page {
 	if err != nil {
 		t.Fatalf("启动 fixture 浏览器: %v", err)
 	}
-	page, err := hrod.NewBrowser(instance, humanize.Config{}).Page()
+	page, err := hrod.NewBrowser(instance, cfg).Page()
 	if err != nil {
 		t.Fatalf("创建 fixture 页面: %v", err)
 	}

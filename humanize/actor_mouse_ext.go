@@ -455,6 +455,13 @@ const (
 	coverEffectChecks = 8
 )
 
+func (m *Mouse) WheelAt(x, y, deltaY float64) error {
+	if err := m.moveTo(Point{X: x, Y: y}, false); err != nil {
+		return err
+	}
+	return m.Scroll(0, deltaY)
+}
+
 func (m *Mouse) Scroll(deltaX, deltaY float64) error {
 	if deltaY == 0 && deltaX == 0 {
 		return nil

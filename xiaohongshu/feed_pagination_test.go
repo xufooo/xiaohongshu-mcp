@@ -5,7 +5,76 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 )
+
+func TestSearchWheelTargetsNestedResults(t *testing.T) {
+	page := navigateFixturePageWithConfig(t, humanize.DefaultConfig())
+	for _, height := range []int{2714, 2307} {
+		html := fmt.Sprintf(`<style>body{margin:0;display:flex}div{height:459px;width:300px;overflow:auto}</style>
+<div id="ai"><section class="note-item" data-model-type="hot_query" style="height:4000px"><a href="/explore/decoy">decoy</a></section></div>
+<div id="results"><section class="note-item" data-model-type="note" data-note-id="old" style="height:%dpx"><span class="title">old</span></section></div>
+<aside id="mask" style="position:fixed;inset:0"></aside>`, height)
+		if err := page.Rod.SetDocumentContent(html); err != nil {
+			t.Fatal(err)
+		}
+		ctx := page.Rod.GetContext()
+		probe, err := evalJSNoCounter(ctx, page, searchWheelJS, SelectorFeedCard)
+		if err != nil || probe.Value.Get("fallback").Bool() || probe.Value.Get("dy").Num() != 0 {
+			t.Fatalf("overlay must block wheel: %v %v", probe, err)
+		}
+		_, err = page.Rod.Eval(`() => {
+			document.getElementById('mask').remove();
+			const box = document.getElementById('results');
+			box.onscroll = () => {
+				if (box.childElementCount === 1 && box.scrollTop >= box.scrollHeight-box.clientHeight-80) box.insertAdjacentHTML('beforeend','<section class="note-item" data-model-type="note"><a href="https://www.xiaohongshu.com/discovery/item/new"><span class="title">new</span></a></section>');
+			};
+		}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if height == 2307 {
+			if _, err := page.Rod.Eval(`() => document.querySelector('#results section').removeAttribute('data-note-id')`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		initial, err := ExtractSearchFeedsFromDOM(page)
+		if err != nil || len(initial) != 1 || (height == 2307 && initial[0].ID != "") {
+			t.Fatalf("initial cards: %v %v", initial, err)
+		}
+		cursor := &FeedCursor{Kind: FeedPageSearch, ReturnedIDs: []string{feedKey(initial[0])}}
+		if height == 2714 {
+			child, cancel := context.WithCancel(ctx)
+			calls := 0
+			_, _, _, err := LoadFeedBatch(child, page.Context(child), FeedPageSearch, cursor, 1, func() ([]Feed, error) {
+				feeds, err := ExtractSearchFeedsFromDOM(page)
+				calls++
+				if calls == 2 {
+					cancel()
+				}
+				return feeds, err
+			})
+			cancel()
+			if !errors.Is(err, context.Canceled) || calls != 2 || len(cursor.ReturnedIDs) != 1 {
+				t.Fatalf("cancel before next wheel: calls=%d cursor=%v err=%v", calls, cursor, err)
+			}
+			if _, err := page.Rod.Eval(`() => document.getElementById('results').scrollTop = 0`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		batch, _, _, err := LoadFeedBatch(ctx, page, FeedPageSearch, cursor, 1, func() ([]Feed, error) {
+			return ExtractSearchFeedsFromDOM(page)
+		})
+		if err != nil || len(batch) != 1 || batch[0].ID != "new" {
+			t.Fatalf("height=%d batch=%v err=%v", height, batch, err)
+		}
+		v, err := page.Rod.Eval(`() => document.getElementById('ai').scrollTop`)
+		if err != nil || v.Value.Num() != 0 {
+			t.Fatalf("AI panel moved: %v %v", v, err)
+		}
+	}
+}
 
 func TestFullFeedBatchOnlyProbesEndWhenNeeded(t *testing.T) {
 	for _, tc := range []struct {

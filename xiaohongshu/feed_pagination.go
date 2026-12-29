@@ -193,6 +193,28 @@ func loadFeedBatchWithOps(ctx context.Context, cursor *FeedCursor, maxItems int,
 	return batch, true, nil
 }
 
+const searchWheelJS = `(selector) => {
+	const host = el => {
+		for (; el && el !== document.scrollingElement; el = el.parentElement) {
+			if (el.scrollHeight > el.clientHeight + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) return el;
+		}
+	};
+	let nested = false;
+	for (const card of document.querySelectorAll(selector)) {
+		if (card.dataset.modelType !== 'note' || !card.getClientRects().length) continue;
+		const box = host(card.parentElement);
+		if (!box) continue;
+		nested = true;
+		const r = card.getBoundingClientRect(), b = box.getBoundingClientRect();
+		const l = Math.max(0,r.left,b.left), t = Math.max(0,r.top,b.top);
+		const w = Math.min(innerWidth,r.right,b.right)-l, h = Math.min(innerHeight,r.bottom,b.bottom)-t;
+		if (w < 8 || h < 8) continue;
+		const x = l+w/2, y = t+h/2, hit = document.elementFromPoint(x,y);
+		if (card.contains(hit) && host(hit) === box) return {x,y,top:box.scrollTop,dy:Math.min(700,box.scrollHeight-box.clientHeight-box.scrollTop)};
+	}
+	return {fallback:!nested};
+}`
+
 func LoadFeedBatch(ctx context.Context, page *hrod.Page, kind FeedPageKind, cursor *FeedCursor, maxItems int, collect func() ([]Feed, error)) ([]Feed, *FeedCursor, bool, error) {
 	if cursor == nil {
 		cursor = &FeedCursor{Kind: kind, CreatedAt: time.Now()}
@@ -200,10 +222,33 @@ func LoadFeedBatch(ctx context.Context, page *hrod.Page, kind FeedPageKind, curs
 	if cursor.ReturnedIDs == nil {
 		cursor.ReturnedIDs = make([]string, 0)
 	}
+	var lastTop float64
+	var wheels int
+	scrollSearch := func(c context.Context) error {
+		v, err := evalJSNoCounter(c, page, searchWheelJS, SelectorFeedCard)
+		if err != nil {
+			return err
+		}
+		if wheels == 0 && v.Value.Get("fallback").Bool() {
+			return page.Context(c).Actor().Mouse.Scroll(0, 700)
+		}
+		top, dy := v.Value.Get("top").Num(), v.Value.Get("dy").Num()
+		if dy <= 1 || (wheels > 0 && top <= lastTop) {
+			wheels = 0
+			return nil
+		}
+		lastTop = top
+		wheels++
+		return page.Context(c).Actor().Mouse.WheelAt(v.Value.Get("x").Num(), v.Value.Get("y").Num(), dy)
+	}
 	var ops feedPageOps
 	ops = feedPageOps{
 		collect: collect,
 		scroll: func() error {
+			if kind == FeedPageSearch {
+				wheels = 0
+				return scrollSearch(ctx)
+			}
 			return page.Actor().Mouse.Scroll(0, 700)
 		},
 		atEnd: func() (bool, error) {
@@ -231,6 +276,20 @@ func LoadFeedBatch(ctx context.Context, page *hrod.Page, kind FeedPageKind, curs
 				}
 				if atEnd {
 					return false, true, nil
+				}
+				if wheels > 0 && wheels < 4 && time.Now().Before(deadline) {
+					wheelCtx, cancel := context.WithDeadline(ctx, deadline)
+					err := scrollSearch(wheelCtx)
+					cancel()
+					if err != nil {
+						if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(deadline) {
+							return false, false, nil
+						}
+						return false, false, err
+					}
+					if wheels > 0 {
+						continue
+					}
 				}
 				if err := page.Context(ctx).SleepRandom(300*time.Millisecond, 500*time.Millisecond); err != nil {
 					return false, false, err
