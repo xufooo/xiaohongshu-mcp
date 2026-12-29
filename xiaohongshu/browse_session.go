@@ -1179,11 +1179,11 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		return result, cursor, hasMore, nil
 	}
 
-	currentSearch, routeErr := isCurrentSearchPage(page.Context(opCtx), keyword)
+	searchTarget, routeErr := pageTargetInfo(opCtx, page.Context(opCtx))
 	if routeErr != nil {
 		return SearchPageResult{}, nil, false, routeErr
 	}
-	if !currentSearch {
+	if !matchesSearchCursorURL(searchTarget.URL, keyword) {
 		return SearchPageResult{}, nil, false, fmt.Errorf("feed cursor 页面不再匹配搜索")
 	}
 	counter := &evalTimeoutCounter{}

@@ -1741,6 +1741,29 @@ func isCurrentSearchPage(page *hrod.Page, keyword string) (bool, error) {
 	return matchesSearchURL(info.URL, keyword), nil
 }
 
+func matchesSearchCursorURL(pageURL, keyword string) bool {
+	if keyword == "" || !isSearchResultPage(pageURL) {
+		return false
+	}
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(query["keyword"]) != 1 {
+		return false
+	}
+	value := query.Get("keyword")
+	if value == keyword {
+		return true
+	}
+	if u.Path != "/search_result_ai" || strings.Contains(keyword, "%") {
+		return false
+	}
+	decoded, err := url.PathUnescape(value)
+	return err == nil && decoded == keyword
+}
+
 func matchesSearchURL(pageURL, keyword string) bool {
 	if !isSearchResultPage(pageURL) {
 		return false

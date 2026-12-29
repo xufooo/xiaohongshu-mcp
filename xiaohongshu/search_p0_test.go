@@ -533,6 +533,39 @@ func TestCurrentSearchRequiresTrustedSearchRouteAndKeyword(t *testing.T) {
 	}
 }
 
+func TestMatchesSearchCursorURL(t *testing.T) {
+	const ai = "https://www.xiaohongshu.com/search_result_ai?keyword="
+	const regular = "https://www.xiaohongshu.com/search_result?keyword="
+	const twice = "%25E4%25B8%25AD"
+	for _, tt := range []struct {
+		page, word string
+		want       bool
+	}{
+		{regular + "%E4%B8%AD", "中", true},
+		{ai + "%E4%B8%AD", "中", true},
+		{ai + twice, "中", true},
+		{ai + twice, "%E4%B8%AD", true},
+		{ai + twice + "%2B", "中+", true},
+		{ai + twice + "%2B", "中 ", false},
+		{regular + twice, "中", false},
+		{ai + twice, "文", false},
+		{ai + twice + "&keyword=x", "中", false},
+		{ai + "x&keyword=x", "x", false},
+		{ai + "%2525E4%2525B8%2525AD", "中", false},
+		{ai + "%2525E4", "%E4", false},
+		{ai + "%25zz", "zz", false},
+		{ai + twice + "#other", "中", false},
+		{"https://example.org/search_result_ai?keyword=" + twice, "中", false},
+	} {
+		if got := matchesSearchCursorURL(tt.page, tt.word); got != tt.want {
+			t.Errorf("matchesSearchCursorURL(%q, %q) = %v, want %v", tt.page, tt.word, got, tt.want)
+		}
+	}
+	if matchesSearchURL(ai+twice, "中") {
+		t.Fatal("首次搜索不能按双编码跳过输入")
+	}
+}
+
 func TestIsSearchResultPage(t *testing.T) {
 	cases := []struct {
 		name string
