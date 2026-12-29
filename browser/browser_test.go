@@ -884,7 +884,6 @@ func TestTargetDestroyedEventWinsOverPostCloseTargetQueryFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("匹配 targetDestroyed watcher 等待超过 watchdog")
 	}
-	client.postCloseQueryRelease <- struct{}{}
 	select {
 	case err := <-closeDone:
 		if err != nil {
@@ -892,8 +891,8 @@ func TestTargetDestroyedEventWinsOverPostCloseTargetQueryFailure(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("关闭超过 deadline: %v", ctx.Err())
-	case <-time.After(2 * time.Second):
-		t.Fatal("ClosePageContext 未在独立 watchdog 内完成")
+	case <-time.After(time.Second):
+		t.Fatal("匹配 targetDestroyed 后未及时取消阻塞的复核查询")
 	}
 	if calls := client.calls(); calls != 1 {
 		t.Fatalf("事件终态确认后不得额外发送 Page.close: calls=%d", calls)

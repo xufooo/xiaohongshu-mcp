@@ -390,6 +390,15 @@ func (m *Manager) closePendingPageRecord(ctx context.Context, pending *pendingPa
 				closeErr = nil
 			} else {
 				verifyCtx, cancelVerify := context.WithTimeout(context.Background(), pageCloseTimeout)
+				if pending.targetDestroyed != nil {
+					go func() {
+						select {
+						case <-pending.targetDestroyed:
+							cancelVerify()
+						case <-verifyCtx.Done():
+						}
+					}()
+				}
 				targetClosed, verifyErr := pageTargetClosed(verifyCtx, pending.page)
 				cancelVerify()
 				if pendingTargetDestroyed(pending) {
