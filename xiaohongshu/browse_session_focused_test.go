@@ -2,6 +2,7 @@ package xiaohongshu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
@@ -359,12 +361,15 @@ func TestFeedCursorFinalRefreshErrorDoesNotConsumePosition(t *testing.T) {
 
 func newFocusedSearchBatchSession(t *testing.T, client *searchP0CDPClient) *BrowseSession {
 	t.Helper()
-	rawPage, _ := newSearchP0Element(t, client)
+	rawPage, rawElement := newSearchP0Element(t, client)
 	manager := NewBrowseSessionManager(time.Minute)
 	t.Cleanup(manager.CloseAll)
 	session := manager.Create(nil, nil, nil)
 	session.mu.Lock()
-	session.page = (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	cfg := humanize.DefaultConfig()
+	cfg.Keyboard.TypoProbability = 0
+	actor := humanize.New(rawPage, cfg)
+	session.page = hrod.NewElement(rawElement, actor).Page().Context(context.Background())
 	session.searchKeyword = "old"
 	feeds := make([]Feed, 10)
 	for i := range feeds {
@@ -566,6 +571,14 @@ func TestSearchBatchWithAIPostCollectDeadline(t *testing.T) {
 				if tc.parent == context.DeadlineExceeded && err.Error() != "search.ai_read: context deadline exceeded" {
 					t.Fatalf("wrong deadline stage: %v", err)
 				}
+				if tc.name == "independent cancel" {
+					session.mu.Lock()
+					block := session.aiBlock
+					session.mu.Unlock()
+					if block.disabled || block.identity != "" || block.keyword != "" || block.requireIdentity {
+						t.Fatalf("independent cancellation committed AI state: %+v", block)
+					}
+				}
 				assertFocusedSearchResults(t, session, false)
 				return
 			}
@@ -651,6 +664,36 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSearchBatchVerifiedNormalSnapshotReplacementRebindsIdentity(t *testing.T) {
+	newState := searchIdentityFixture(t, "new", "round-new", "round-new", "message-new", "message-new")
+	newState = json.RawMessage(strings.Replace(string(newState), `"id":"old"`, `"id":"new"`, 1))
+	client := &searchP0CDPClient{
+		feedBatch: true, searchRoute: true, searchAIRoute: true, searchKeyword: "old", searchKeywordOnInput: "new",
+		inputProbe: `,"focusedTarget":true`,
+		searchStateFixture:  searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old"),
+		searchFixtureHref:   "https://www.xiaohongshu.com/search_result_ai?keyword=old",
+		searchFixtureInput:  "old",
+		searchResultFixture: newState,
+		searchResultHref:    "https://www.xiaohongshu.com/search_result_ai?keyword=new",
+		searchResultInput:   "new",
+	}
+	session := newFocusedSearchBatchSession(t, client)
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		if n == 1 {
+			return aiProbeResult("rround-old", "rround-old", "old", true, 3, "old")
+		}
+		return aiProbeResult("rround-new", "rround-new", "new", false, 3, "new")
+	}
+	result, _, _, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if err != nil || len(result.Feeds) != 1 || result.AIChat == nil || result.AIChat.Content != "new" ||
+		client.aiProbes != 2 || block.disabled || block.identity != "rround-new" {
+		t.Fatalf("normal snapshot replacement failed to rebind: result=%+v err=%v probes=%d block=%+v", result, err, client.aiProbes, block)
 	}
 }
 
@@ -1213,7 +1256,7 @@ func TestSearchBatchWithAITimeoutStages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := deadlineContext()
 			defer cancel()
-			err := NewSearchAction(nil).searchByUI(ctx, nil, &evalTimeoutCounter{}, "new", "about:blank", tc.markTimeoutStages)
+			err := NewSearchAction(nil).searchByUI(ctx, nil, &evalTimeoutCounter{}, "new", "about:blank", tc.markTimeoutStages, nil)
 			if tc.wantStage {
 				if err == nil || err.Error() != "search.ui_entry: context deadline exceeded" || !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("marked UI entry deadline mismatch: %v", err)
@@ -1346,15 +1389,26 @@ func TestSearchBatchSuccessfulKeywordReplacementCommitsNewResults(t *testing.T) 
 	session.mu.Lock()
 	keyword := session.searchKeyword
 	results := len(session.semanticResultsLocked())
+	hasSearched := session.hasSearched
 	session.mu.Unlock()
-	if keyword != "new" || results != 1 {
-		t.Fatalf("new search was not committed: keyword=%q results=%d", keyword, results)
+	if keyword != "new" || results != 1 || !hasSearched {
+		t.Fatalf("new search was not committed: keyword=%q results=%d hasSearched=%t", keyword, results, hasSearched)
 	}
 	if got, err := session.resolveResult("0"); err != nil || got.ID != "a" {
 		t.Fatalf("new result index was not committed: feed=%+v err=%v", got, err)
 	}
 	if _, err := session.resolveResult("old-0"); err == nil {
 		t.Fatal("successful replacement retained an old note ID reference")
+	}
+	client.searchRoute = false
+	if feeds, _, _, err := session.ListFeedsBatch(context.Background(), nil, 1); err != nil || len(feeds) != 1 {
+		t.Fatalf("home feed after search failed: feeds=%v err=%v", feeds, err)
+	}
+	session.mu.Lock()
+	keyword, hasSearched = session.searchKeyword, session.hasSearched
+	session.mu.Unlock()
+	if keyword != "" || !hasSearched {
+		t.Fatalf("home navigation erased search history: keyword=%q hasSearched=%t", keyword, hasSearched)
 	}
 }
 
@@ -1392,6 +1446,82 @@ func TestSearchBatchFailedPreflightAfterHomePreservesHomeResults(t *testing.T) {
 	}
 	if _, err := session.resolveResult("a"); err == nil {
 		t.Fatal("home results retained the previous search ID")
+	}
+}
+
+func TestSearchBatchSnapshotTimeoutUsesOnlyVerifiedBaseline(t *testing.T) {
+	cleanState := json.RawMessage(`{"search":{"searchKeyword":"","feeds":[]}}`)
+	resultState := json.RawMessage(`{"search":{"searchKeyword":"new","feeds":[{"id":"new","title":"new result"}]}}`)
+	unknownState := json.RawMessage(`{"search":{"searchKeyword":"old","aiActive":true,"feeds":[{"id":"old","title":"old result"}]}}`)
+	for _, tc := range []struct {
+		name        string
+		initial     json.RawMessage
+		firstSearch bool
+		wantAI      bool
+	}{
+		{"clean first search", cleanState, true, true},
+		{"verified identity", searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old"), false, true},
+		{"conflicting aliases", searchIdentityFixture(t, "old", "round-old", "round-other", "message-old", "message-old"), false, false},
+		{"history without identity", unknownState, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{
+				feedBatch: true, searchRoute: !tc.firstSearch, searchAIRoute: true, searchKeyword: "old",
+				inputProbe: `,"focusedTarget":true`,
+				searchStateFixture: tc.initial, searchResultFixture: resultState,
+				searchFixtureHref: "https://www.xiaohongshu.com/search_result_ai?keyword=old",
+				searchResultHref: "https://www.xiaohongshu.com/search_result_ai?keyword=new",
+				searchFixtureInput: "old", searchResultInput: "new", searchKeywordOnInput: "new",
+			}
+			if tc.firstSearch {
+				client.searchKeyword = ""
+				client.searchFixtureHref = "https://www.xiaohongshu.com/explore"
+				client.searchFixtureInput = ""
+			}
+			session := newFocusedSearchBatchSession(t, client)
+			if tc.firstSearch {
+				session.mu.Lock()
+				session.searchKeyword = ""
+				session.hasSearched = false
+				session.results = nil
+				session.nextResultIndex = 0
+				session.aiBlock = searchAIBlock{}
+				session.mu.Unlock()
+			}
+			client.aiProbeHook = func(eval context.Context, n int) ([]byte, error) {
+				if n == 1 {
+					<-eval.Done()
+					return nil, eval.Err()
+				}
+				return aiProbeResult("rround-new", "rround-new", "fresh answer", false, 0, "new")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			result, next, more, err := session.SearchBatchWithAI(ctx, "new", nil, nil, 1)
+			if err != nil || len(result.Feeds) != 1 || result.Feeds[0].ID != "a" || next == nil || !more {
+				t.Fatalf("search result chain failed: result=%+v next=%v more=%t probes=%d baseline=%d err=%v", result, next, more, client.aiProbes, client.searchBaselineProbes, err)
+			}
+			if client.aiProbes != map[bool]int{true: 2, false: 1}[tc.wantAI] || client.searchBaselineProbes != 2 {
+				t.Fatalf("wrong verified recovery path: AI probes=%d baseline probes=%d", client.aiProbes, client.searchBaselineProbes)
+			}
+			if (result.AIChat != nil) != tc.wantAI || (result.AIChat != nil && result.AIChat.Content != "fresh answer") {
+				t.Fatalf("AI recovery mismatch: result=%+v", result)
+			}
+			session.mu.Lock()
+			block := session.aiBlock
+			session.mu.Unlock()
+			if tc.wantAI {
+				if block.disabled || block.requireIdentity || block.identity != "rround-new" {
+					t.Fatalf("verified baseline failed to exclude every old identity: %+v", block)
+				}
+				if tc.firstSearch && len(block.excluded) != 0 || !tc.firstSearch &&
+					(!block.excluded["rround-old"] || !block.excluded["mmessage-old"]) {
+					t.Fatalf("verified baseline failed to exclude every old identity: %+v", block)
+				}
+			} else if !block.disabled || block.identity != "" {
+				t.Fatalf("unverified baseline lifted AI isolation: %+v", block)
+			}
+		})
 	}
 }
 

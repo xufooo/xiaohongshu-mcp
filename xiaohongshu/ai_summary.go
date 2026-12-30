@@ -38,6 +38,9 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 			probe, err := probeAIResponseState(ctx, page, counter, "", -1)
 			if err != nil {
 				lastErr = err
+				if errors.Is(err, context.Canceled) {
+					return "", false, fatalWait(err)
+				}
 				return "", false, err
 			}
 			lastErr = nil

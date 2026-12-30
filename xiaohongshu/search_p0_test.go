@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,11 +23,12 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
-const aiProbeNodeRunner = `const {expr,state,href} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const aiProbeNodeRunner = `const {expr,state,href,input} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const searchInput = {isConnected:true,value:input,innerText:input,textContent:input,select:()=>{}}
 const value = require("vm").runInNewContext(expr, {
   URL, location:{href},
   window:{__INITIAL_STATE__:state},
-  document:{querySelectorAll:()=>[]}
+  document:{activeElement:searchInput,querySelectorAll:()=>[],querySelector:(selector)=>String(selector).toLowerCase().includes("search")?searchInput:null,execCommand:()=>true}
 })
 process.stdout.write(value)`
 
@@ -56,6 +58,15 @@ type searchP0CDPClient struct {
 	aiProbeHook          func(context.Context, int) ([]byte, error)
 	aiStateFixture       json.RawMessage
 	aiFixtureHref        string
+	searchStateFixture   json.RawMessage
+	searchResultFixture  json.RawMessage
+	searchFixtureHref    string
+	searchResultHref     string
+	searchFixtureInput   string
+	searchResultInput    string
+	searchBaselineProbes int
+	searchKeywordOnInput string
+	searchInputCleared   bool
 	endSignalErr         error
 	aiProbes             int
 	aiProbeExpressions   []string
@@ -84,6 +95,11 @@ func (c *searchP0CDPClient) Close() {
 func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, params interface{}) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.searchKeywordOnInput != "" && (method == "Input.dispatchKeyEvent" || method == "Input.insertText") {
+		c.searchKeyword = c.searchKeywordOnInput
+		c.searchRoute = true
+		c.searchInputCleared = false
 	}
 	if c.inputProbe != "" {
 		switch method {
@@ -127,7 +143,7 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			_ = json.Unmarshal(raw, &request)
 		}
 		switch {
-		case strings.Contains(request.Expression, "const search = unwrapRef(window.__INITIAL_STATE__?.search)"):
+		case strings.Contains(request.Expression, "const search = unwrapRef(rootState?.search)"):
 			c.aiProbes++
 			c.aiProbeExpressions = append(c.aiProbeExpressions, request.Expression)
 			if len(c.aiStateFixture) > 0 {
@@ -158,6 +174,48 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 				return nil, c.aiProbeErr
 			}
 			return []byte(`{"result":{"type":"string","value":"{}"}}`), nil
+		case c.searchKeywordOnInput != "" && strings.Contains(request.Expression, `document.execCommand("delete", false)`):
+			c.searchInputCleared = true
+			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
+		case c.searchKeywordOnInput != "" && strings.Contains(request.Expression, "focused: el === document.activeElement"):
+			value := c.searchKeyword
+			if c.searchInputCleared {
+				value = ""
+			}
+			state, _ := json.Marshal(map[string]any{"found": true, "focused": true, "empty": value == "", "value": value})
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, string(state))), nil
+		case len(c.searchStateFixture) > 0 && strings.Contains(request.Expression, "const navSearchInput = document.querySelector("):
+			href := c.searchFixtureHref
+			if href == "" {
+				href = "https://www.xiaohongshu.com/search_result?keyword=old"
+			}
+			probe, _ := json.Marshal(searchInputProbe{
+				URL: href, ReadyState: "complete", HasApp: true,
+				HasSearchInput: true, SearchInputVisible: true, SelectedSelector: "#search-input-ai",
+			})
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, string(probe))), nil
+		case len(c.searchStateFixture) > 0 && strings.Contains(request.Expression, "trusted_search_route"):
+			c.searchBaselineProbes++
+			state, href, inputValue := c.searchStateFixture, c.searchFixtureHref, c.searchFixtureInput
+			if c.searchBaselineProbes > 1 && len(c.searchResultFixture) > 0 {
+				state, href, inputValue = c.searchResultFixture, c.searchResultHref, c.searchResultInput
+			}
+			input, err := json.Marshal(struct {
+				Expr  string          `json:"expr"`
+				State json.RawMessage `json:"state"`
+				Href  string          `json:"href"`
+				Input string          `json:"input"`
+			}{request.Expression, state, href, inputValue})
+			if err != nil {
+				return nil, err
+			}
+			cmd := exec.CommandContext(ctx, "node", "-e", aiProbeNodeRunner)
+			cmd.Stdin = bytes.NewReader(input)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				return nil, fmt.Errorf("执行生产搜索基线 JS: %w: %s", err, output)
+			}
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, string(output))), nil
 		case c.feedBatch && !c.searchRoute && strings.Contains(request.Expression, "out.home_feed_count = sizeOf(unwrap(state.feed?.feeds))"):
 			return []byte(`{"result":{"type":"string","value":"{\"home_feed_count\":1}"}}`), nil
 		case c.feedBatch && strings.Contains(request.Expression, "Array.isArray(feeds?.value)"):
@@ -195,7 +253,7 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			raw, _ := json.Marshal(params)
 			_ = json.Unmarshal(raw, &request)
 		}
-		if c.inputProbe != "" && len(c.inputEvents) > 32 {
+		if c.inputProbe != "" && c.searchKeywordOnInput == "" && len(c.inputEvents) > 32 {
 			return nil, fmt.Errorf("search typing CDP call budget exceeded: %s", request.FunctionDeclaration)
 		}
 		if c.inputProbe != "" && strings.Contains(request.FunctionDeclaration, "/* visible */") {
@@ -228,6 +286,8 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			return []byte(`{"result":{"type":"string","value":"[800,600]"}}`), nil
 		case strings.Contains(request.FunctionDeclaration, "getComputedStyle(this).visibility"):
 			return []byte(`{"result":{"type":"string","value":"visible"}}`), nil
+		case c.searchKeywordOnInput != "" && strings.Contains(request.FunctionDeclaration, "const clickable = visible && hit"):
+			return []byte(`{"result":{"type":"string","value":"{\"connected\":true,\"visible\":true,\"clickable\":true,\"left\":10,\"top\":20,\"width\":100,\"height\":40}"}}`), nil
 		case strings.Contains(request.FunctionDeclaration, "elementFromPoint"):
 			if c.hit {
 				return []byte(`{"result":{"type":"boolean","value":true}}`), nil
@@ -1088,6 +1148,7 @@ func TestAIProbeExecutesProductionJSFixture(t *testing.T) {
 	probe, err := probeAIResponseState(ctx, page, nil, "", -1)
 	reply, pending := normalizeAIResponse(probe)
 	if err != nil || probe.IdentityConflict || probe.identity(keyword) != "rround" || probe.ConversationUserMessageID != "msg" ||
+		!slices.Equal(probe.IdentityAliases, []string{"rround", "mmsg"}) ||
 		len(elements) != 76 || len(parts) != 52 || len(wantMarkdown) != 911 || reply == nil || pending || reply.Content != wantMarkdown {
 		t.Fatalf("production JS fixture mismatch: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
 	}
@@ -1209,7 +1270,7 @@ func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
 	if conversationAt < 0 || preSearchAt <= conversationAt {
 		t.Fatalf("预采集缺少旧轮身份元数据: %s", expression)
 	}
-	for _, field := range []string{"conversation_question:", "conversation_round_id:", "user_round_id:", "ai_round_id:", "conversation_id:", "user_conversation_id:", "ai_conversation_id:"} {
+	for _, field := range []string{"conversation_question:", "conversation_round_id:", "user_round_id:", "ai_round_id:", "conversation_id:", "user_conversation_id:", "ai_conversation_id:", "identity_aliases:", "identity_conflict:"} {
 		if !strings.Contains(expression[conversationAt:preSearchAt], field) {
 			t.Fatalf("预采集缺少 %q", field)
 		}
@@ -1334,5 +1395,287 @@ func TestFirstSearchResultIdentity(t *testing.T) {
 	probe.StateSignature = "new"
 	if !searchResultsReady(probe, baseline) {
 		t.Fatal("matching changed results rejected")
+	}
+}
+
+func TestCleanFirstSearchBaselineRequiresTrustedEmptyDiscoveryState(t *testing.T) {
+	if !isCleanFirstSearchBaseline(searchResultsKeywordProbe{
+		TrustedExplorePage: true, HasInitialState: true, HasSearchInput: true, IdentityProjectionComplete: true,
+	}) {
+		t.Fatal("clean trusted explore baseline was rejected")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*searchResultsKeywordProbe)
+	}{
+		{"untrusted route", func(p *searchResultsKeywordProbe) { p.TrustedExplorePage = false }},
+		{"search state keyword", func(p *searchResultsKeywordProbe) { p.HasStateKeyword = true }},
+		{"search URL keyword", func(p *searchResultsKeywordProbe) { p.HasURLKeyword = true }},
+		{"search input keyword", func(p *searchResultsKeywordProbe) { p.InputKeyword = "old" }},
+		{"old search feeds", func(p *searchResultsKeywordProbe) { p.HasStateFeeds = true }},
+		{"AI history", func(p *searchResultsKeywordProbe) { p.HasAIHistory = true }},
+		{"identity alias", func(p *searchResultsKeywordProbe) { p.IdentityAliases = []string{"rold"} }},
+		{"identity conflict", func(p *searchResultsKeywordProbe) { p.IdentityConflict = true }},
+		{"incomplete identity projection", func(p *searchResultsKeywordProbe) { p.IdentityProjectionComplete = false }},
+		{"missing state", func(p *searchResultsKeywordProbe) { p.HasInitialState = false }},
+		{"missing search input", func(p *searchResultsKeywordProbe) { p.HasSearchInput = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := searchResultsKeywordProbe{
+				TrustedExplorePage: true, HasInitialState: true, HasSearchInput: true, IdentityProjectionComplete: true,
+			}
+			tc.mutate(&probe)
+			if isCleanFirstSearchBaseline(probe) {
+				t.Fatal("dirty baseline was accepted")
+			}
+		})
+	}
+}
+
+func TestCleanFirstSearchRecoveryRequiresUnboundFirstSearch(t *testing.T) {
+	baseline := searchResultsBaseline{CleanFirstSearch: true}
+	block := &searchAIBlock{disabled: true}
+	if !canRecoverCleanFirstSearch(true, block, baseline) {
+		t.Fatal("clean first search did not recover")
+	}
+	for _, tc := range []struct {
+		name     string
+		first    bool
+		baseline searchResultsBaseline
+		block    searchAIBlock
+	}{
+		{"not first search", false, baseline, searchAIBlock{disabled: true}},
+		{"dirty baseline", true, searchResultsBaseline{}, searchAIBlock{disabled: true}},
+		{"bound identity", true, baseline, searchAIBlock{disabled: true, identity: "rold"}},
+		{"excluded identity", true, baseline, searchAIBlock{disabled: true, excluded: map[string]bool{"rold": true}}},
+		{"not disabled", true, baseline, searchAIBlock{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if canRecoverCleanFirstSearch(tc.first, &tc.block, tc.baseline) {
+				t.Fatal("unsafe recovery was accepted")
+			}
+		})
+	}
+}
+
+func TestVerifiedSearchBaselineRequiresCompleteIdentityAndRequest(t *testing.T) {
+	base := searchResultsKeywordProbe{
+		TrustedSearchPage: true, SearchURL: "https://www.xiaohongshu.com/search_result_ai?keyword=old", ProjectedSearchKeyword: "old",
+		HasInitialState: true, HasSearchState: true, HasSearchInput: true,
+		HasStateKeyword: true, StateKeyword: "old", HasURLKeyword: true, URLKeyword: "old", InputKeyword: "old",
+		IdentityProjectionComplete: true, HasAIHistory: true, IdentityAliases: []string{"rold", "mold"},
+	}
+	if !isVerifiedSearchIdentityBaseline(base) {
+		t.Fatal("complete trusted replacement baseline was rejected")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*searchResultsKeywordProbe)
+	}{
+		{"untrusted route", func(p *searchResultsKeywordProbe) { p.TrustedSearchPage = false }},
+		{"missing search state", func(p *searchResultsKeywordProbe) { p.HasSearchState = false }},
+		{"missing input", func(p *searchResultsKeywordProbe) { p.HasSearchInput = false }},
+		{"input mismatch", func(p *searchResultsKeywordProbe) { p.InputKeyword = "other" }},
+		{"state mismatch", func(p *searchResultsKeywordProbe) { p.StateKeyword = "other" }},
+		{"projection mismatch", func(p *searchResultsKeywordProbe) { p.ProjectedSearchKeyword = "other" }},
+		{"duplicate URL keyword", func(p *searchResultsKeywordProbe) { p.SearchURL += "&keyword=old" }},
+		{"incomplete projection", func(p *searchResultsKeywordProbe) { p.IdentityProjectionComplete = false }},
+		{"identity conflict", func(p *searchResultsKeywordProbe) { p.IdentityConflict = true }},
+		{"unknown old history", func(p *searchResultsKeywordProbe) { p.IdentityAliases = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := base
+			tc.mutate(&probe)
+			if isVerifiedSearchIdentityBaseline(probe) {
+				t.Fatal("unverified replacement baseline was accepted")
+			}
+		})
+	}
+	clean := base
+	clean.HasAIHistory = false
+	clean.IdentityAliases = nil
+	if !isVerifiedSearchIdentityBaseline(clean) {
+		t.Fatal("complete baseline with no old AI history was rejected")
+	}
+	block := &searchAIBlock{disabled: true, excluded: map[string]bool{"rold": true}}
+	if !canRecoverVerifiedSearchBaseline(block, searchResultsBaseline{VerifiedSearchIdentity: true, IdentityAliases: base.IdentityAliases}) {
+		t.Fatal("verified replacement baseline did not permit identity-gated recovery")
+	}
+	if canRecoverVerifiedSearchBaseline(block, searchResultsBaseline{}) {
+		t.Fatal("unknown replacement baseline permitted recovery")
+	}
+}
+
+func searchIdentityFixture(t *testing.T, keyword, searchRound, searchRoundAlias, message, messageAlias string) json.RawMessage {
+	t.Helper()
+	ref := func(value any) any { return map[string]any{"__v_isRef": true, "value": value} }
+	state := map[string]any{
+		"search": ref(map[string]any{
+			"searchKeyword": ref(keyword),
+			"currentSearchRoundId": ref(searchRound), "searchRoundId": ref(searchRoundAlias),
+			"currentUserMessageId": ref(message), "userMessageId": ref(messageAlias),
+			"feeds": ref([]any{map[string]any{"id": "old", "title": "old result"}}),
+		}),
+		"conversation": ref(map[string]any{"activeConversation": ref(map[string]any{
+			"conversationId": ref("conversation-old"),
+			"rounds": ref([]any{ref(map[string]any{
+				"roundId": ref(searchRound), "id": ref(searchRoundAlias),
+				"userMessage": ref(map[string]any{"msgId": ref(message), "roundId": ref(searchRound), "conversationId": ref("conversation-old"), "text": keyword}),
+				"aiMessage": ref(map[string]any{"roundId": ref(searchRound), "conversationId": ref("conversation-old"), "text": "cached", "isFinished": true}),
+			})}),
+		})}),
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestSearchResultsBaselineExecutesSharedProductionIdentityProjection(t *testing.T) {
+	client := &searchP0CDPClient{
+		searchStateFixture: searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old"),
+		searchFixtureHref: "https://www.xiaohongshu.com/search_result_ai?keyword=old",
+		searchFixtureInput: "old",
+	}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	probe, err := probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || !probe.TrustedSearchPage || !probe.IdentityProjectionComplete || probe.IdentityConflict ||
+		!probe.HasAIHistory || !isVerifiedSearchIdentityBaseline(probe) ||
+		!slices.Equal(probe.IdentityAliases, []string{"rround-old", "mmessage-old"}) {
+		t.Fatalf("production baseline projection mismatch: probe=%+v err=%v", probe, err)
+	}
+	wrappedFixture, err := json.Marshal(map[string]any{
+		"__v_isRef": true,
+		"value":     searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.searchStateFixture = wrappedFixture
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || probe.StateKeyword != "old" || probe.ProjectedSearchKeyword != "old" || !isVerifiedSearchIdentityBaseline(probe) {
+		t.Fatalf("wrapped root baseline projection mismatch: probe=%+v err=%v", probe, err)
+	}
+
+	client.searchStateFixture = searchIdentityFixture(t, "old", "round-old", "round-other", "message-old", "message-old")
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || !probe.IdentityConflict || isVerifiedSearchIdentityBaseline(probe) {
+		t.Fatalf("conflicting identity aliases escaped baseline: probe=%+v err=%v", probe, err)
+	}
+	client.searchFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=&keyword=old"
+	client.searchStateFixture = searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old")
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || isVerifiedSearchIdentityBaseline(probe) {
+		t.Fatalf("duplicate URL keyword was accepted: probe=%+v err=%v", probe, err)
+	}
+}
+
+func TestAIProbeRejectsExcludedAliasAlongsideNewPrimaryIdentity(t *testing.T) {
+	client := &searchP0CDPClient{
+		aiStateFixture: searchIdentityFixture(t, "new", "round-new", "round-old", "message-new", "message-new"),
+		aiFixtureHref:  "https://www.xiaohongshu.com/search_result_ai?keyword=new",
+	}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	block := &searchAIBlock{keyword: "new", excluded: map[string]bool{"rround-old": true}}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || probe.ConversationText != "" || block.identity != "" {
+		t.Fatalf("excluded alias escaped beside a new primary identity: probe=%+v block=%+v err=%v", probe, block, err)
+	}
+}
+
+func TestAIProbeRejectsExcludedAliasWithoutProjectionConflict(t *testing.T) {
+	client := &searchP0CDPClient{
+		aiStateFixture: searchIdentityFixture(t, "new", "round-new", "round-new", "message-old", "message-old"),
+		aiFixtureHref:  "https://www.xiaohongshu.com/search_result_ai?keyword=new",
+	}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	block := &searchAIBlock{keyword: "new", excluded: map[string]bool{"mmessage-old": true}}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || probe.ConversationText != "" || block.identity != "" {
+		t.Fatalf("excluded alias escaped without projection conflict: probe=%+v block=%+v err=%v", probe, block, err)
+	}
+}
+
+func TestAIProbeRejectsNoIdentityReplyForWrongKeyword(t *testing.T) {
+	ref := func(value any) any { return map[string]any{"__v_isRef": true, "value": value} }
+	state := map[string]any{
+		"search": ref(map[string]any{
+			"searchKeyword": ref("other"),
+			"oneboxInfo":   ref(map[string]any{"content": ref("cached answer")}),
+		}),
+		"conversation": ref(map[string]any{"activeConversation": ref(map[string]any{"rounds": ref([]any{})})}),
+	}
+	rawState, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &searchP0CDPClient{
+		aiStateFixture: rawState,
+		aiFixtureHref:  "https://www.xiaohongshu.com/search_result_ai?keyword=other",
+	}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	block := &searchAIBlock{keyword: "new"}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || probe.OneboxInfo != nil || block.identity != "" {
+		t.Fatalf("wrong-keyword fallback escaped: probe=%+v block=%+v err=%v", probe, block, err)
+	}
+}
+
+func TestAIIdentityProjectionUnwrapsRootStateAndExcludesHistory(t *testing.T) {
+	ref := func(value any) any { return map[string]any{"__v_isRef": true, "value": value} }
+	round := func(id, message string) any {
+		return ref(map[string]any{
+			"roundId": ref(id),
+			"userMessage": ref(map[string]any{
+				"msgId": ref(message), "roundId": ref(id), "conversationId": ref("conversation"), "text": ref("new"),
+			}),
+			"aiMessage": ref(map[string]any{
+				"roundId": ref(id), "conversationId": ref("conversation"), "text": ref("answer"), "isFinished": ref(true),
+			}),
+		})
+	}
+	makeState := func(searchRound, searchMessage string, rounds []any) json.RawMessage {
+		state := map[string]any{
+			"search": ref(map[string]any{
+				"searchKeyword": ref("new"), "currentSearchRoundId": ref(searchRound), "currentUserMessageId": ref(searchMessage),
+			}),
+			"conversation": ref(map[string]any{"activeConversation": ref(map[string]any{
+				"conversationId": ref("conversation"), "rounds": ref(rounds),
+			})}),
+		}
+		encoded, err := json.Marshal(map[string]any{"__v_isRef": true, "value": state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	oldRound, newRound := round("round-A", "message-A"), round("round-B", "message-B")
+	client := &searchP0CDPClient{
+		searchStateFixture: makeState("round-B", "message-B", []any{oldRound, newRound}),
+		searchFixtureHref:  "https://www.xiaohongshu.com/search_result_ai?keyword=new",
+		searchFixtureInput: "new",
+	}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+	baseline, err := probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || baseline.ProjectedSearchKeyword != "new" || !baseline.HasAIHistory || isCleanFirstSearchBaseline(baseline) ||
+		!slices.Contains(baseline.IdentityAliases, "rround-A") || !slices.Contains(baseline.IdentityAliases, "mmessage-A") {
+		t.Fatalf("root wrapper or historical aliases were missed: probe=%+v err=%v", baseline, err)
+	}
+
+	client.aiStateFixture = makeState("round-A", "message-A", []any{oldRound})
+	client.aiFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=new"
+	block := &searchAIBlock{keyword: "new", excluded: make(map[string]bool)}
+	for _, alias := range baseline.IdentityAliases {
+		block.excluded[alias] = true
+	}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || probe.ConversationText != "" {
+		t.Fatalf("historical A replay escaped after B: probe=%+v err=%v", probe, err)
 	}
 }

@@ -288,6 +288,7 @@ type BrowseSession struct {
 	scrollY    int
 	// searchKeyword 是最近一次搜索的关键词，用于给 AI 总结标注来源。
 	searchKeyword     string
+	hasSearched       bool
 	aiBlock           searchAIBlock
 	seenNotes         map[string]bool
 	results           map[string]Feed
@@ -1012,10 +1013,11 @@ func (s *BrowseSession) ListFeeds(ctx context.Context) ([]Feed, error) {
 }
 
 type searchAIBlock struct {
-	disabled bool
-	identity string
-	keyword  string
-	excluded map[string]bool
+	disabled        bool
+	requireIdentity bool
+	identity        string
+	keyword         string
+	excluded        map[string]bool
 }
 
 type searchAIKey struct{}
@@ -1026,9 +1028,10 @@ func (b *searchAIBlock) accept(id string) bool {
 	}
 	if !b.disabled && b.identity == "" {
 		b.identity = id
+		b.requireIdentity = false
 	}
 	if b.disabled && b.identity != "" && id[0] == b.identity[0] && id != b.identity {
-		b.identity, b.disabled = id, false
+		b.identity, b.disabled, b.requireIdentity = id, false, false
 	}
 	return !b.disabled && id == b.identity
 }
@@ -1097,6 +1100,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 	page := s.page
 	block := s.aiBlock
 	block.excluded = maps.Clone(block.excluded)
+	firstSearch := !s.hasSearched && s.searchKeyword == ""
 	block.disabled = block.disabled || (block.identity != "" && keyword != s.searchKeyword)
 	s.mu.Unlock()
 
@@ -1117,8 +1121,8 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if opCtx.Err() == nil && !IsFatalRendererError(err) &&
-				(block.disabled || block.identity != s.aiBlock.identity) {
+			if opCtx.Err() == nil && !errors.Is(err, context.Canceled) && !IsFatalRendererError(err) &&
+				(block.disabled || block.identity != s.aiBlock.identity || block.keyword != s.aiBlock.keyword) {
 				block.disabled = true
 				s.aiBlock = block
 			}
@@ -1132,7 +1136,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		action := NewSearchAction(page.Context(opCtx))
 		var allFeeds []Feed
 		if includeAI {
-			searchResult, searchErr := action.search(opCtx, keyword, true, &block, filters...)
+			searchResult, searchErr := action.search(opCtx, keyword, true, &block, firstSearch, filters...)
 			if searchErr != nil {
 				return SearchPageResult{}, nil, false, searchErr
 			}
@@ -1182,6 +1186,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		s.results, s.nextResultIndex = replaceSessionResults(feeds)
 		s.resetNotificationSurfaceLocked()
 		s.searchKeyword = keyword
+		s.hasSearched = true
 		s.aiBlock = block
 		s.recordTimelineLocked("search", keyword, "ok", time.Now(), fmt.Sprintf("results=%d", len(feeds)))
 		s.mu.Unlock()
