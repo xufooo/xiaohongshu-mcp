@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/url"
 	"strconv"
@@ -1013,13 +1014,20 @@ func (s *BrowseSession) ListFeeds(ctx context.Context) ([]Feed, error) {
 type searchAIBlock struct {
 	disabled bool
 	identity string
+	keyword  string
 	excluded map[string]bool
 }
 
 type searchAIKey struct{}
 
 func (b *searchAIBlock) accept(id string) bool {
-	if b.disabled && b.identity != "" && id != "" && id[0] == b.identity[0] && id != b.identity && !b.excluded[id] {
+	if id == "" || b.excluded[id] {
+		return false
+	}
+	if !b.disabled && b.identity == "" {
+		b.identity = id
+	}
+	if b.disabled && b.identity != "" && id[0] == b.identity[0] && id != b.identity {
 		b.identity, b.disabled = id, false
 	}
 	return !b.disabled && id == b.identity
@@ -1088,6 +1096,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 	s.mu.Lock()
 	page := s.page
 	block := s.aiBlock
+	block.excluded = maps.Clone(block.excluded)
 	block.disabled = block.disabled || (block.identity != "" && keyword != s.searchKeyword)
 	s.mu.Unlock()
 
@@ -1108,7 +1117,8 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if block.disabled || block.identity != s.aiBlock.identity {
+			if opCtx.Err() == nil && !IsFatalRendererError(err) &&
+				(block.disabled || block.identity != s.aiBlock.identity) {
 				block.disabled = true
 				s.aiBlock = block
 			}
@@ -3312,6 +3322,7 @@ func (s *BrowseSession) AISummary(ctx context.Context) (result *AISummaryRespons
 		return nil, err
 	}
 	var block searchAIBlock
+	var originalIdentity string
 	defer func() {
 		defer s.releaseOperation()
 		s.endOperation(err)
@@ -3320,11 +3331,15 @@ func (s *BrowseSession) AISummary(ctx context.Context) (result *AISummaryRespons
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if opCtx.Err() != nil {
-			result, err = nil, opCtx.Err()
+		if cause := opCtx.Err(); cause != nil {
+			result, err = nil, cause
 			return
 		}
-		if !s.closed && s.aiBlock.identity == "" && block.identity != "" && !block.disabled {
+		if !s.closed && originalIdentity == "" && s.aiBlock.identity == "" &&
+			!block.disabled && block.identity != "" &&
+			((err == nil && result != nil) ||
+				errors.Is(err, errAIEmpty) ||
+				errors.Is(err, errAIUnconfirmed)) {
 			s.aiBlock = block
 		}
 	}()
@@ -3333,6 +3348,9 @@ func (s *BrowseSession) AISummary(ctx context.Context) (result *AISummaryRespons
 	page := s.page
 	keyword := s.searchKeyword
 	block = s.aiBlock
+	originalIdentity = block.identity
+	block.excluded = maps.Clone(block.excluded)
+	block.keyword = keyword
 	s.mu.Unlock()
 	if keyword == "" || block.disabled {
 		return nil, fmt.Errorf("当前搜索没有可确认来源的 AI 总结")

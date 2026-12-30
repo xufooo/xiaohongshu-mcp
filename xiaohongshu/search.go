@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/url"
 	"sort"
 	"strings"
@@ -263,6 +262,7 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 
 func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, block *searchAIBlock, filters ...FilterOption) (SearchPageResult, error) {
 	started := time.Now()
+	block.keyword = keyword
 	if err := validateSearchFilterRequest(filters); err != nil {
 		return SearchPageResult{}, err
 	}
@@ -279,9 +279,10 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 		return SearchPageResult{}, err
 	}
 	if !currentSearch {
-		excluded := make(map[string]bool, len(block.excluded)+2)
-		maps.Copy(excluded, block.excluded)
-		block.excluded = excluded
+		if block.excluded == nil {
+			block.excluded = make(map[string]bool, 2)
+		}
+		excluded := block.excluded
 		if block.identity != "" {
 			excluded[block.identity] = true
 		}
@@ -297,11 +298,31 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 			return SearchPageResult{}, err
 		} else {
 			previousAIState = &probe
-			if id := probe.identity(); id != "" || block.disabled || block.identity != "" {
-				if id != "" {
-					excluded[id] = true
+			hasSearchRoundID := probe.SearchRoundID != nil && strings.TrimSpace(string(probe.SearchRoundID)) != "null"
+			hasUserMessageID := probe.UserMessageID != nil && strings.TrimSpace(string(probe.UserMessageID)) != "null"
+			for i, raw := range []json.RawMessage{probe.SearchRoundID, probe.UserMessageID} {
+				if id, ok := decodeAIStateValue(raw).(string); ok && strings.TrimSpace(id) != "" {
+					prefix := "r"
+					if i == 1 {
+						prefix = "m"
+					}
+					excluded[prefix+strings.TrimSpace(id)] = true
 				}
+			}
+			if probe.ConversationIdentity != "" {
+				excluded[probe.ConversationIdentity] = true
+			}
+			if mid := strings.TrimSpace(probe.ConversationUserMessageID); mid != "" {
+				excluded["m"+mid] = true
+			}
+			id := probe.identity(probe.SearchKeyword)
+			if id != "" {
+				excluded[id] = true
 				block.disabled, block.identity = true, id
+			} else if block.disabled || block.identity != "" || probe.ConversationActive ||
+				probe.ConversationIdentity != "" || probe.DomAIMessageID != "" || probe.DomAITextLength > 0 ||
+				hasSearchRoundID || hasUserMessageID {
+				block.disabled, block.identity = true, ""
 			}
 		}
 	}
@@ -1110,29 +1131,123 @@ func collectSearchFeedsTimed(ctx context.Context, page *hrod.Page, counter *eval
 }
 
 type aiStateProbe struct {
-	OneboxInfo         json.RawMessage `json:"onebox_info"`
-	DQAInstantElements json.RawMessage `json:"dqa_instant_elements"`
-	Active             bool            `json:"active"`
-	SearchRoundID      json.RawMessage `json:"search_round_id"`
-	UserMessageID      json.RawMessage `json:"user_message_id"`
-	DomAIMessageID     string          `json:"dom_ai_message_id"`
-	DomAITextLength    int             `json:"dom_ai_text_length"`
-	DomAIText          string          `json:"dom_ai_text"`
+	OneboxInfo                json.RawMessage `json:"onebox_info"`
+	DQAInstantElements        json.RawMessage `json:"dqa_instant_elements"`
+	Active                    bool            `json:"active"`
+	SearchRoundID             json.RawMessage `json:"search_round_id"`
+	UserMessageID             json.RawMessage `json:"user_message_id"`
+	DomAIMessageID            string          `json:"dom_ai_message_id"`
+	DomAITextLength           int             `json:"dom_ai_text_length"`
+	DomAIText                 string          `json:"dom_ai_text"`
+	SearchKeyword             string          `json:"search_keyword"`
+	SearchURL                 string          `json:"search_url"`
+	TrustedAIRoute            bool            `json:"trusted_ai_route"`
+	IdentityConflict          bool            `json:"identity_conflict"`
 	// 页面真正在用的 AI 会话（实测 search_result_ai）：答案与完成标志都在这里。
-	ConversationActive   bool   `json:"conversation_active"`
-	ConversationIdentity string `json:"conversation_identity"`
-	ConversationText     string `json:"conversation_text"`
-	ConversationComplete bool   `json:"conversation_complete"`
-	ConversationFinished bool   `json:"conversation_finished"`
+	ConversationActive        bool   `json:"conversation_active"`
+	ConversationIdentity      string `json:"conversation_identity"`
+	ConversationQuestion      string `json:"conversation_question"`
+	ConversationRoundID       string `json:"conversation_round_id"`
+	UserRoundID               string `json:"user_round_id"`
+	AIRoundID                 string `json:"ai_round_id"`
+	ConversationUserMessageID string `json:"conversation_user_message_id"`
+	ConversationID            string `json:"conversation_id"`
+	UserConversationID        string `json:"user_conversation_id"`
+	AIConversationID          string `json:"ai_conversation_id"`
+	ConversationText          string `json:"conversation_text"`
+	ConversationComplete      bool   `json:"conversation_complete"`
+	ConversationFinished      bool   `json:"conversation_finished"`
+	ConversationTimeout       bool   `json:"conversation_timeout"`
+	AgentMarkdownText         string `json:"agent_markdown_text"`
 }
 
-func (p aiStateProbe) identity() string {
+func (p aiStateProbe) identity(expectedKeyword string) string {
 	for i, raw := range []json.RawMessage{p.SearchRoundID, p.UserMessageID} {
 		if id, ok := decodeAIStateValue(raw).(string); ok && strings.TrimSpace(id) != "" {
 			return []string{"r", "m"}[i] + strings.TrimSpace(id)
 		}
 	}
-	return ""
+	if strings.TrimSpace(string(p.SearchRoundID)) != "null" || strings.TrimSpace(string(p.UserMessageID)) != "null" ||
+		!p.matchesSearchRequest(expectedKeyword, true) {
+		return ""
+	}
+	roundID := strings.TrimSpace(p.ConversationRoundID)
+	if roundID == "" || roundID != strings.TrimSpace(p.UserRoundID) || roundID != strings.TrimSpace(p.AIRoundID) {
+		return ""
+	}
+	conversationID := strings.TrimSpace(p.ConversationID)
+	if conversationID == "" || conversationID != strings.TrimSpace(p.UserConversationID) ||
+		conversationID != strings.TrimSpace(p.AIConversationID) {
+		return ""
+	}
+	return "r" + roundID
+}
+
+func (p aiStateProbe) matchesSearchRequest(keyword string, strict bool) bool {
+	if keyword == "" {
+		return false
+	}
+	if strict {
+		return p.TrustedAIRoute && p.SearchKeyword == keyword && matchesSearchCursorURL(p.SearchURL, keyword) &&
+			p.ConversationQuestion == keyword
+	}
+	return (p.SearchKeyword == "" || p.SearchKeyword == keyword) &&
+		(p.SearchURL == "" || p.TrustedAIRoute && matchesSearchCursorURL(p.SearchURL, keyword)) &&
+		(p.ConversationQuestion == "" || p.ConversationQuestion == keyword)
+}
+
+func (p aiStateProbe) matchesConversationIdentity(identity string) bool {
+	if !p.ConversationActive || len(identity) < 2 {
+		return false
+	}
+	prefix, value := identity[:1], identity[1:]
+	var roundID, conversationID string
+	for _, id := range []string{p.ConversationRoundID, p.UserRoundID, p.AIRoundID} {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if roundID != "" && roundID != id || prefix == "r" && id != value {
+			return false
+		}
+		roundID = id
+	}
+	for _, id := range []string{p.ConversationID, p.UserConversationID, p.AIConversationID} {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if conversationID != "" && conversationID != id {
+			return false
+		}
+		conversationID = id
+	}
+	msgID := strings.TrimSpace(p.ConversationUserMessageID)
+	if c := strings.TrimSpace(p.ConversationIdentity); c != "" {
+		if len(c) < 2 {
+			return false
+		}
+		switch c[0] {
+		case 'r':
+			if roundID != "" && roundID != c[1:] {
+				return false
+			}
+			roundID = c[1:]
+		case 'm':
+			if msgID != "" && msgID != c[1:] {
+				return false
+			}
+			msgID = c[1:]
+		default:
+			return false
+		}
+	}
+	searchMsg, _ := decodeAIStateValue(p.UserMessageID).(string)
+	if m := strings.TrimSpace(searchMsg); m != "" && msgID != "" && m != msgID {
+		return false
+	}
+	return prefix == "r" && roundID == value ||
+		prefix == "m" && msgID == value
 }
 
 func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousState *aiStateProbe) (*AIChatReply, error) {
@@ -1157,6 +1272,9 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 			}
 			previousDOMMessageID = probe.DomAIMessageID
 			previousDOMTextLength = probe.DomAITextLength
+			if probe.IdentityConflict || probe.ConversationTimeout {
+				return nil, nil
+			}
 			reply, pending := normalizeAIResponse(probe)
 			if reply != nil {
 				lastReply = reply
@@ -1187,15 +1305,21 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 	// AI 激活状态 → 有界轮询等待回复
 	deadline := time.Now().Add(aiResponseWaitTimeout)
 	var lastReply *AIChatReply
-	var prevRoundID, prevMsgID string
 	previousDOMMessageID := previousState.DomAIMessageID
 	previousDOMTextLength := previousState.DomAITextLength
+	var prevRoundID, prevMsgID string
 	if previousState.SearchRoundID != nil {
-		json.Unmarshal(previousState.SearchRoundID, &prevRoundID)
+		_ = json.Unmarshal(previousState.SearchRoundID, &prevRoundID)
 	}
 	if previousState.UserMessageID != nil {
-		json.Unmarshal(previousState.UserMessageID, &prevMsgID)
+		_ = json.Unmarshal(previousState.UserMessageID, &prevMsgID)
 	}
+	block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock)
+	expectedKeyword := previousState.SearchKeyword
+	if block != nil && block.keyword != "" {
+		expectedKeyword = block.keyword
+	}
+	prevAIIdentity := previousState.identity(previousState.SearchKeyword)
 
 	for {
 		remaining := time.Until(deadline)
@@ -1219,16 +1343,21 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 		previousDOMMessageID = probe.DomAIMessageID
 		previousDOMTextLength = probe.DomAITextLength
 
-		// 用 round/message ID 判断是否有新回复，不依赖正文内容
 		var curRoundID, curMsgID string
 		if probe.SearchRoundID != nil {
-			json.Unmarshal(probe.SearchRoundID, &curRoundID)
+			_ = json.Unmarshal(probe.SearchRoundID, &curRoundID)
 		}
 		if probe.UserMessageID != nil {
-			json.Unmarshal(probe.UserMessageID, &curMsgID)
+			_ = json.Unmarshal(probe.UserMessageID, &curMsgID)
 		}
+		curAIIdentity := probe.identity(expectedKeyword)
 		idsChanged := curRoundID != prevRoundID || curMsgID != prevMsgID
-
+		if prevRoundID == "" && prevMsgID == "" && curRoundID == "" && curMsgID == "" {
+			idsChanged = curAIIdentity != prevAIIdentity
+		}
+		if probe.IdentityConflict || probe.ConversationTimeout {
+			return nil, nil
+		}
 		reply, pending := normalizeAIResponse(probe)
 		if (idsChanged || domChanged) && reply != nil {
 			lastReply = reply
@@ -1339,6 +1468,26 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 		};
 
 		const search = unwrapRef(window.__INITIAL_STATE__?.search);
+		const routeInfo = (() => {
+			try {
+				const current = new URL(location.href);
+				return {
+					trusted: current.protocol === "https:" && current.hostname === "www.xiaohongshu.com" && current.pathname === "/search_result_ai",
+					url: current.href,
+				};
+			} catch (_) { return {trusted: false, url: ""}; }
+		})();
+		const searchKeywordValue = unwrapRef(search?.searchKeyword);
+		const searchKeyword = typeof searchKeywordValue === "string" ? searchKeywordValue : "";
+		const limitText = (text) => {
+			let end = Math.min(text.length, textLimit);
+			if (end < text.length) {
+				const last = text.charCodeAt(end - 1);
+				const next = text.charCodeAt(end);
+				if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+			}
+			return text.slice(0, end);
+		};
 
 		// 页面版本不同，AI 字段可能位于 search 或其 AI 子状态中。
 		const roots = search ? [
@@ -1365,11 +1514,11 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 					const text = aiMsg.textContent.trim();
 					if (text.length > 50) {
 						const messageID = aiMsg.getAttribute("data-message-id") || aiMsg.getAttribute("data-msg-id") || aiMsg.id || "";
-						const textLength = Math.min(text.length, textLimit);
+						const clipped = limitText(text);
 						return {
 							messageID,
-							textLength,
-							text: !preSearch && (messageID !== previousDOMMessageID || textLength !== previousDOMTextLength) ? text.slice(0, textLimit) : "",
+							textLength: clipped.length,
+							text: !preSearch && (messageID !== previousDOMMessageID || clipped.length !== previousDOMTextLength) ? clipped : "",
 						};
 					}
 				}
@@ -1377,9 +1526,74 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			} catch (e) { return {messageID: "", textLength: 0, text: ""}; }
 		})();
 
+		const conversation = (() => {
+			const conv = unwrapRef(window.__INITIAL_STATE__?.conversation?.activeConversation);
+			const rounds = unwrapRef(conv?.rounds);
+			if (!Array.isArray(rounds) || rounds.length === 0) {
+				return {active: false, text: "", complete: false, finished: false, timeout: false, identity: "", markdownText: ""};
+			}
+			const round = unwrapRef(rounds[rounds.length - 1]);
+			const ai = unwrapRef(round?.aiMessage);
+			const user = unwrapRef(round?.userMessage);
+			const stringID = (value) => {
+				value = unwrapRef(value);
+				return typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+			};
+			const rid = stringID(round?.roundId) || stringID(round?.id);
+			const text = preSearch ? "" : (typeof ai?.text === "string" ? limitText(ai.text) : "");
+			const questionValue = unwrapRef(user?.text);
+			const question = typeof questionValue === "string" ? questionValue : "";
+			const userMessageID = stringID(user?.msgId) || stringID(round?.userMessageId);
+			const markdownText = (() => {
+				if (preSearch) return "";
+				const source = unwrapRef(ai?.agentElements);
+				if (!Array.isArray(source)) return "";
+				const parts = [];
+				for (const rawElement of source) {
+					const element = unwrapRef(rawElement);
+					if (unwrapRef(element?.type) !== "markdown" || unwrapRef(element?.elementType) !== "markdown" || typeof element?.content !== "string") continue;
+					parts.push(element.content);
+				}
+				return limitText(parts.join(""));
+			})();
+			return {
+				identity: rid ? "r" + rid : userMessageID ? "m" + userMessageID : "",
+				active: true,
+				text,
+				complete: unwrapRef(round?.isComplete) === true,
+				finished: unwrapRef(ai?.isFinished) === true,
+				timeout: unwrapRef(ai?.isTimeout) === true,
+				question,
+				roundID: rid,
+				userRoundID: stringID(user?.roundId),
+				aiRoundID: stringID(ai?.roundId),
+				userMessageID,
+				conversationID: stringID(conv?.conversationId),
+				userConversationID: stringID(user?.conversationId),
+				aiConversationID: stringID(ai?.conversationId),
+				markdownText,
+			};
+		})();
+		const identityFields = {
+			search_keyword: searchKeyword,
+			search_url: routeInfo.url,
+			trusted_ai_route: routeInfo.trusted,
+			conversation_active: conversation.active,
+			conversation_identity: conversation.identity,
+			conversation_question: conversation.question || "",
+			conversation_round_id: conversation.roundID || "",
+			user_round_id: conversation.userRoundID || "",
+			ai_round_id: conversation.aiRoundID || "",
+			conversation_user_message_id: conversation.userMessageID || "",
+			conversation_id: conversation.conversationID || "",
+			user_conversation_id: conversation.userConversationID || "",
+			ai_conversation_id: conversation.aiConversationID || "",
+		};
+
 		if (preSearch) {
-			if (roots.length === 0 && domAI.textLength === 0) return JSON.stringify({});
+			if (roots.length === 0 && domAI.textLength === 0 && !conversation.active) return JSON.stringify(identityFields);
 			return JSON.stringify({
+				...identityFields,
 				active: Boolean(pick("aiWendianActive", "wendianActive", "aiActive")),
 				search_round_id: project(pick("currentSearchRoundId", "searchRoundId")),
 				user_message_id: project(pick("currentUserMessageId", "userMessageId")),
@@ -1388,33 +1602,13 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			});
 		}
 
-		// 实测（search_result_ai）：AI 答案与完成标志都在 conversation.activeConversation：
-		// rounds[last].aiMessage.text 流式增长；round.isComplete 与 aiMessage.isFinished 是页面自己的完成标志。
-		const conversation = (() => {
-			const conv = unwrapRef(window.__INITIAL_STATE__?.conversation?.activeConversation);
-			const rounds = unwrapRef(conv?.rounds);
-			if (!Array.isArray(rounds) || rounds.length === 0) {
-				return {active: false, text: "", complete: false, finished: false};
-			}
-			const round = unwrapRef(rounds[rounds.length - 1]);
-			const ai = unwrapRef(round?.aiMessage);
-			const rid = unwrapRef(round?.roundId ?? round?.id);
-			const text = typeof ai?.text === "string" ? ai.text : "";
-			return {
-				identity: rid ? "r" + rid : "m" + (unwrapRef(round?.userMessageId) || ""),
-				active: true,
-				text: text.slice(0, textLimit),
-				complete: Boolean(round?.isComplete),
-				finished: Boolean(ai?.isFinished),
-			};
-		})();
-
 		return JSON.stringify({
-			conversation_active: conversation.active,
-			conversation_identity: conversation.identity,
+			...identityFields,
 			conversation_text: conversation.text,
 			conversation_complete: conversation.complete,
 			conversation_finished: conversation.finished,
+			conversation_timeout: conversation.timeout,
+			agent_markdown_text: conversation.markdownText,
 			onebox_info: project(pick("oneboxInfo", "oneBoxInfo")),
 			dqa_instant_elements: project(pick("dqaInstantElements", "dqaElements")),
 			active: Boolean(pick("aiWendianActive", "wendianActive", "aiActive")),
@@ -1436,24 +1630,56 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 	if err := json.Unmarshal([]byte(result.Value.Str()), &probe); err != nil {
 		return aiStateProbe{}, fmt.Errorf("解析搜索页 AI 状态失败: %w", err)
 	}
-	if block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock); block != nil {
-		id := probe.identity()
-		if !preSearch && block.identity == "" && !block.disabled && id != "" {
-			block.identity = id
+	block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock)
+	if preSearch {
+		return probe, nil
+	}
+	expectedKeyword := probe.SearchKeyword
+	if block != nil {
+		expectedKeyword = block.keyword
+	}
+	id := probe.identity(expectedKeyword)
+	requestMatches := block == nil || block.keyword == "" || probe.matchesSearchRequest(block.keyword, false)
+	if block != nil {
+		if id == "" {
+			if block.disabled || block.identity != "" || probe.ConversationActive || probe.ConversationIdentity != "" {
+				return aiStateProbe{IdentityConflict: true}, nil
+			}
+			probe.AgentMarkdownText = ""
+			return probe, nil
 		}
-		if block.identity != "" && (!block.accept(id) || !probe.ConversationActive || probe.ConversationIdentity != block.identity) {
-			return aiStateProbe{}, nil
+		if !requestMatches || !block.accept(id) {
+			return aiStateProbe{IdentityConflict: true}, nil
 		}
+		if !probe.matchesConversationIdentity(id) {
+			if other := probe.ConversationIdentity; other != "" && other != block.identity {
+				if block.excluded == nil {
+					block.excluded = make(map[string]bool, 2)
+				}
+				block.excluded[other] = true
+			}
+			return aiStateProbe{IdentityConflict: true}, nil
+		}
+	} else if id != "" && !probe.matchesConversationIdentity(id) {
+		return aiStateProbe{IdentityConflict: true}, nil
 	}
 	return probe, nil
 }
 
 func normalizeAIResponse(probe aiStateProbe) (*AIChatReply, bool) {
+	if probe.IdentityConflict || probe.ConversationTimeout {
+		return nil, false
+	}
 	// conversation（页面正在使用的 AI 会话）优先：它是流式答案本体，完成标志也在同一处。
 	if probe.ConversationActive {
 		pending := !probe.ConversationComplete || !probe.ConversationFinished
-		if text := strings.TrimSpace(probe.ConversationText); text != "" {
-			return &AIChatReply{Content: text, HasMore: pending}, pending
+		if strings.TrimSpace(probe.ConversationText) != "" {
+			return &AIChatReply{Content: probe.ConversationText, HasMore: pending}, pending
+		}
+		if !pending {
+			if strings.TrimSpace(probe.AgentMarkdownText) != "" {
+				return &AIChatReply{Content: probe.AgentMarkdownText}, false
+			}
 		}
 		return nil, pending
 	}

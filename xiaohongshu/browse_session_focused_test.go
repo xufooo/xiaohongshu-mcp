@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -616,11 +617,11 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 					client.searchKeyword = "new"
 					return aiProbeResult(tc.before, "", "", tc.active, tc.length)
 				case 2:
-					return aiProbeResult(tc.after, tc.conversation, tc.text, false, 0)
+					return aiProbeResult(tc.after, tc.conversation, tc.text, false, 0, "new")
 				case 3, 4:
-					return aiProbeResult("rold", "rold", "old", false, 0)
+					return aiProbeResult("rold", "rold", "old", false, 0, "new")
 				}
-				return aiProbeResult("rnew", "rnew", "new", false, 0)
+				return aiProbeResult("rnew", "rnew", "new", false, 0, "new")
 			}
 			got, _, _, err := s.SearchBatchWithAI(ctx, "new", nil, nil, 1)
 			s.mu.Lock()
@@ -633,8 +634,12 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 				t.Fatalf("result=%v err=%v probes=%d block=%+v", got, err, client.aiProbes, block)
 			}
 			if tc.want == "blocked" || tc.want == "late" || (tc.before == "" && tc.after != "" && tc.want == "reply") {
-				if summary, err := s.AISummary(ctx); err == nil || summary != nil || len(s.opToken) != 1 || (tc.want == "blocked" && client.aiProbes != 2) {
+				probes := client.aiProbes
+				if summary, err := s.AISummary(ctx); err == nil || summary != nil || len(s.opToken) != 1 {
 					t.Fatalf("stale summary=%v err=%v probes=%d", summary, err, client.aiProbes)
+				}
+				if tc.want == "blocked" && client.aiProbes != probes {
+					t.Fatalf("disabled summary probed again: before=%d after=%d", probes, client.aiProbes)
 				}
 			}
 			if tc.want == "late" {
@@ -646,6 +651,84 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAISummaryDisabledBlockCannotRebind(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchAIRoute: true, searchKeyword: "new"}
+	session := newFocusedSearchBatchSession(t, client)
+	session.mu.Lock()
+	session.searchKeyword = "new"
+	session.aiBlock = searchAIBlock{disabled: true, identity: "rround-old", excluded: map[string]bool{"rround-old": true}}
+	before := session.aiBlock
+	session.mu.Unlock()
+	summary, err := session.AISummary(context.Background())
+	if err == nil || summary != nil || client.aiProbes != 0 || len(session.opToken) != 1 {
+		t.Fatalf("disabled summary reached the probe: summary=%+v err=%v probes=%d", summary, err, client.aiProbes)
+	}
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if !reflect.DeepEqual(block, before) || slices.Contains(session.Guidance("", nil).AvailableTools, "get_ai_summary") {
+		t.Fatalf("disabled block changed or remained advertised: before=%+v after=%+v", before, block)
+	}
+}
+
+func TestSearchPreflightConflictExcludesSearchAndConversationIdentity(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+	session := newFocusedSearchBatchSession(t, client)
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		if n == 1 {
+			client.searchKeyword = "new"
+			data, err := aiProbeResult("rB", "rA", "stale", true, 0)
+			return []byte(strings.Replace(string(data), `\"conversation_identity\":\"rA\"`, `\"conversation_identity\":\"rA\",\"conversation_user_message_id\":\"old\"`, 1)), err
+		}
+		return aiProbeResult("rA", "rA", "replayed", false, 0, "new")
+	}
+	result, _, _, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || len(result.Feeds) != 1 || result.AIChat != nil || client.aiProbes != 2 {
+		t.Fatalf("preflight-conflicting reply escaped: result=%+v err=%v probes=%d", result, err, client.aiProbes)
+	}
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if !block.disabled || block.identity != "rB" || !block.excluded["rA"] || !block.excluded["rB"] || !block.excluded["mold"] {
+		t.Fatalf("preflight identities were not isolated: %+v", block)
+	}
+	for _, id := range []string{"rA", "rB"} {
+		client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+			return aiProbeResult(id, id, "replayed", false, 0, "new")
+		}
+		probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, &block), session.page, nil, "", -1)
+		reply, _ := normalizeAIResponse(probe)
+		if err != nil || !probe.IdentityConflict || reply != nil {
+			t.Fatalf("excluded preflight identity %s escaped: probe=%+v reply=%+v err=%v", id, probe, reply, err)
+		}
+	}
+
+	client = &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+	session = newFocusedSearchBatchSession(t, client)
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		client.searchKeyword = "new"
+		return aiProbeResult("", "rlegacy", "old", false, 0)
+	}
+	result, _, _, err = session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || result.AIChat != nil || client.aiProbes != 1 {
+		t.Fatalf("unverifiable preflight conversation was not isolated: result=%+v err=%v probes=%d", result, err, client.aiProbes)
+	}
+	session.mu.Lock()
+	block = session.aiBlock
+	session.mu.Unlock()
+	if !block.disabled || block.identity != "" || !block.excluded["rlegacy"] {
+		t.Fatalf("unverifiable preflight identity was not retained: %+v", block)
+	}
+	client.aiProbeHook = func(context.Context, int) ([]byte, error) {
+		return aiProbeFallbackResult("new", "legacy", "conv", "old")
+	}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, &block), session.page, nil, "", -1)
+	reply, _ := normalizeAIResponse(probe)
+	if err != nil || !probe.IdentityConflict || reply != nil {
+		t.Fatalf("completed fallback fields revived the preflight body: probe=%+v reply=%+v err=%v", probe, reply, err)
 	}
 }
 
@@ -671,27 +754,31 @@ func TestAISummaryPendingThenComplete(t *testing.T) {
 		cancelRefresh()
 		return nil, context.Canceled
 	}
+	s.mu.Lock()
+	blockBefore := s.aiBlock
+	blockBefore.excluded = maps.Clone(blockBefore.excluded)
+	s.mu.Unlock()
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
-		return aiProbeResult("rdiscard", "rdiscard", "discard", false, 0)
+		return aiProbeResult("rdiscard", "rdiscard", "discard", false, 0, "new")
 	}
 	if discarded, err := s.AISummary(refresh); !errors.Is(err, context.Canceled) || discarded != nil || len(s.opToken) != 1 {
 		t.Fatalf("discarded=%+v err=%v", discarded, err)
 	}
 	s.evalJS = previous
 	s.mu.Lock()
-	bound := s.aiBlock.identity
+	blockAfter := s.aiBlock
 	s.mu.Unlock()
-	if bound != "" {
-		t.Fatalf("canceled refresh committed %q", bound)
+	if !reflect.DeepEqual(blockAfter, blockBefore) {
+		t.Fatalf("canceled refresh committed block changes: before=%+v after=%+v", blockBefore, blockAfter)
 	}
 	first := true
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
 		if first {
 			first = false
-			data, err := aiProbeResult("rnew", "rnew", "未完", false, 0)
+			data, err := aiProbeResult("rnew", "rnew", "未完", false, 0, "new")
 			return []byte(strings.Replace(string(data), `conversation_finished\":true`, `conversation_finished\":false`, 1)), err
 		}
-		return aiProbeResult("rold", "rold", "old", false, 0)
+		return aiProbeResult("rold", "rold", "old", false, 0, "new")
 	}
 	if got, err := s.AISummary(ctx); !errors.Is(err, errAIUnconfirmed) || got != nil {
 		t.Fatalf("changed round=%+v err=%v", got, err)
@@ -709,13 +796,13 @@ func TestAISummaryPendingThenComplete(t *testing.T) {
 		t.Fatalf("unconfirmed=%+v err=%v", got, err)
 	}
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
-		return aiProbeResult("rold", "rold", "old", false, 0)
+		return aiProbeResult("rold", "rold", "old", false, 0, "new")
 	}
 	if got, err := s.AISummary(ctx); err == nil || got != nil {
 		t.Fatalf("unexpected old round=%+v err=%v", got, err)
 	}
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
-		data, err := aiProbeResult("rnew", "rnew", "未完", false, 0)
+		data, err := aiProbeResult("rnew", "rnew", "未完", false, 0, "new")
 		return []byte(strings.Replace(string(data), `conversation_finished\":true`, `conversation_finished\":false`, 1)), err
 	}
 	got, err := s.AISummary(ctx)
@@ -723,7 +810,7 @@ func TestAISummaryPendingThenComplete(t *testing.T) {
 		t.Fatalf("pending=%+v err=%v", got, err)
 	}
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
-		return aiProbeResult("rold", "rold", "旧", false, 0)
+		return aiProbeResult("rold", "rold", "旧", false, 0, "new")
 	}
 	if stale, err := s.AISummary(ctx); err == nil || stale != nil || len(s.opToken) != 1 {
 		t.Fatalf("stale=%+v err=%v", stale, err)
@@ -738,11 +825,54 @@ func TestAISummaryPendingThenComplete(t *testing.T) {
 		t.Fatalf("canceled=%+v err=%v", canceled, err)
 	}
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
-		return aiProbeResult("rnew", "rnew", "完成", false, 0)
+		return aiProbeResult("rnew", "rnew", "完成", false, 0, "new")
 	}
 	got, err = s.AISummary(ctx)
 	if err != nil || got == nil || got.Pending || got.Content != "完成" || got.Length != 2 || len(s.opToken) != 1 {
 		t.Fatalf("complete=%+v err=%v", got, err)
+	}
+}
+
+func TestAITimeoutDropsPollingReplyAndSummaryBinding(t *testing.T) {
+	client := &searchP0CDPClient{}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	for _, prev := range []*aiStateProbe{nil, {Active: true}} {
+		start := client.aiProbes
+		client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+			if n == start+1 {
+				data, err := aiProbeResult("rnew", "rnew", "未完", false, 0, "new")
+				return []byte(strings.Replace(string(data),
+					`conversation_finished\":true`,
+					`conversation_finished\":false`, 1)), err
+			}
+			return aiProbeTimeoutResult("rnew", "new")
+		}
+		ctx := context.WithValue(context.Background(), searchAIKey{},
+			&searchAIBlock{keyword: "new"})
+		reply, err := readAIResponseFromState(ctx, page, nil, prev)
+		if err != nil || reply != nil || client.aiProbes != start+2 {
+			t.Fatalf("timeout leaked: reply=%+v err=%v probes=%d",
+				reply, err, client.aiProbes-start)
+		}
+	}
+
+	client = &searchP0CDPClient{feedBatch: true, searchRoute: true, searchAIRoute: true, searchKeyword: "new"}
+	session := newFocusedSearchBatchSession(t, client)
+	session.mu.Lock()
+	session.searchKeyword = "new"
+	session.mu.Unlock()
+	client.aiProbeHook = func(context.Context, int) ([]byte, error) {
+		return aiProbeTimeoutResult("rnew", "new")
+	}
+	if summary, err := session.AISummary(context.Background()); !errors.Is(err, errAITimeout) || errors.Is(err, errAIEmpty) || summary != nil {
+		t.Fatalf("timeout summary classification changed: summary=%+v err=%v", summary, err)
+	}
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if block.identity != "" || block.disabled {
+		t.Fatalf("timed-out summary committed identity: %+v", block)
 	}
 }
 
@@ -755,16 +885,22 @@ func TestAISummaryEmptyCompletionRetainsRound(t *testing.T) {
 	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
 		switch n {
 		case 1:
-			return aiProbeResult("rnew", "rnew", " ", false, 0)
+			return aiProbeResult("rnew", "rnew", " ", false, 0, "old")
 		case 2:
 			return aiProbeResult("rold", "rold", "old", false, 0)
 		}
-		return aiProbeResult("rnew", "rnew", "new", false, 0)
+		return aiProbeResult("rnew", "rnew", "new", false, 0, "old")
 	}
 	for i := 0; i < 2; i++ {
 		if got, err := s.AISummary(context.Background()); err == nil || got != nil {
 			t.Fatalf("probe=%d got=%v err=%v", i, got, err)
 		}
+	}
+	s.mu.Lock()
+	block := s.aiBlock
+	s.mu.Unlock()
+	if block.disabled || block.identity != "rnew" {
+		t.Fatalf("empty completion did not retain the verified round: %+v", block)
 	}
 	if got, err := s.AISummary(context.Background()); err != nil || got == nil || got.Content != "new" {
 		t.Fatalf("got=%v err=%v", got, err)
@@ -788,12 +924,12 @@ func TestAISearchExcludesEarlierSnapshot(t *testing.T) {
 				client.searchKeyword = "new"
 				return aiProbeResult("rB", "", "", true, 0)
 			case 2:
-				return aiProbeResult("rC", "rC", "C", false, 0)
+				return aiProbeResult("rC", "rC", "C", false, 0, "new")
 			case 3:
 				client.searchKeyword = "next"
 				return aiProbeResult("rC", "", "", true, 0)
 			}
-			return aiProbeResult(final, final, final, false, 0)
+			return aiProbeResult(final, final, final, false, 0, "next")
 		}
 		if tc.fail {
 			client.endSignalErr = context.DeadlineExceeded
@@ -918,7 +1054,7 @@ func TestSearchBatchSnapshotIsolation(t *testing.T) {
 				client.searchRoute, client.searchKeyword = true, tc.word
 				return aiProbeResult(tc.before, "", "", true, 0)
 			}
-			return aiProbeResult(tc.after, tc.after, tc.after, false, 0)
+			return aiProbeResult(tc.after, tc.after, tc.after, false, 0, tc.word)
 		}
 		if tc.fail {
 			client.collectionErr = failure

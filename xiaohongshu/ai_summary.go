@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
 var errAIUnconfirmed = errors.New("当前搜索轮次尚无匹配的 AI 会话")
+var errAIEmpty = errors.New("AI 总结已结束但正文为空")
+var errAITimeout = errors.New("AI 总结生成超时")
 
 // AI 总结（搜索页的「问点点」/ AI 搜索答案）。
 //
@@ -40,6 +41,12 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 				return "", false, err
 			}
 			lastErr = nil
+			if probe.IdentityConflict {
+				return "", false, fatalWait(errAIUnconfirmed)
+			}
+			if probe.ConversationTimeout {
+				return "", false, fatalWait(errAITimeout)
+			}
 			if !probe.ConversationActive {
 				if unbound && block.identity != "" {
 					return "", false, fatalWait(errAIUnconfirmed)
@@ -47,18 +54,16 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 				// 普通搜索页没有 AI 会话：等下去也不会出现，立刻如实报错。
 				return "", false, fatalWait(errors.New("当前搜索页没有 AI 总结（该关键词未触发 AI 回复）"))
 			}
-			id := probe.identity()
-			if block == nil || id == "" || id != probe.ConversationIdentity || (block.identity != "" && block.identity != id) {
-				return "", false, fatalWait(errors.New("无法确认 AI 总结所属搜索轮次"))
+			if block == nil || block.disabled || block.identity == "" {
+				return "", false, fatalWait(errAIUnconfirmed)
 			}
-			block.identity = id
 			reply, pending := normalizeAIResponse(probe)
 			if pending {
-				last = &AIChatReply{Content: strings.TrimSpace(probe.ConversationText), HasMore: true}
+				last = &AIChatReply{Content: probe.ConversationText, HasMore: true}
 				return "", false, nil
 			}
 			if reply == nil {
-				return "", false, fatalWait(errors.New("AI 总结已结束但正文为空"))
+				return "", false, fatalWait(errAIEmpty)
 			}
 			last = reply
 			return reply.Content, true, nil
@@ -79,6 +84,5 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 	if last == nil {
 		return nil, errors.New("AI 总结为空")
 	}
-	last.Content = strings.TrimSpace(last.Content)
 	return last, nil
 }

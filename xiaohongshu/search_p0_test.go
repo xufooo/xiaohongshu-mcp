@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,14 @@ import (
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
+
+const aiProbeNodeRunner = `const {expr,state,href} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const value = require("vm").runInNewContext(expr, {
+  URL, location:{href},
+  window:{__INITIAL_STATE__:state},
+  document:{querySelectorAll:()=>[]}
+})
+process.stdout.write(value)`
 
 type searchP0CDPClient struct {
 	inputProbe           string
@@ -34,6 +44,7 @@ type searchP0CDPClient struct {
 	mouseEvents          []proto.InputDispatchMouseEventType
 	feedBatch            bool
 	searchRoute          bool
+	searchAIRoute        bool
 	searchKeyword        string
 	collections          int
 	homeCollectionResult string
@@ -43,6 +54,8 @@ type searchP0CDPClient struct {
 	homeReadErr          error
 	aiProbeErr           error
 	aiProbeHook          func(context.Context, int) ([]byte, error)
+	aiStateFixture       json.RawMessage
+	aiFixtureHref        string
 	endSignalErr         error
 	aiProbes             int
 	aiProbeExpressions   []string
@@ -97,7 +110,11 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			if keyword == "" {
 				keyword = "same"
 			}
-			return []byte(fmt.Sprintf(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/search_result?keyword=%s"}}`, keyword)), nil
+			route := "/search_result"
+			if c.searchAIRoute {
+				route = "/search_result_ai"
+			}
+			return []byte(fmt.Sprintf(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com%s?keyword=%s"}}`, route, keyword)), nil
 		}
 		if c.feedBatch {
 			return []byte(`{"targetInfo":{"targetId":"target-1","url":"https://www.xiaohongshu.com/explore"}}`), nil
@@ -113,6 +130,27 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		case strings.Contains(request.Expression, "const search = unwrapRef(window.__INITIAL_STATE__?.search)"):
 			c.aiProbes++
 			c.aiProbeExpressions = append(c.aiProbeExpressions, request.Expression)
+			if len(c.aiStateFixture) > 0 {
+				href := c.aiFixtureHref
+				if href == "" {
+					href = "https://www.xiaohongshu.com/search_result_ai?keyword=same"
+				}
+				input, err := json.Marshal(struct {
+					Expr  string          `json:"expr"`
+					State json.RawMessage `json:"state"`
+					Href  string          `json:"href"`
+				}{request.Expression, c.aiStateFixture, href})
+				if err != nil {
+					return nil, err
+				}
+			cmd := exec.CommandContext(ctx, "node", "-e", aiProbeNodeRunner)
+			cmd.Stdin = bytes.NewReader(input)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				return nil, fmt.Errorf("执行生产 AI 探针 JS: %w: %s", err, output)
+			}
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, string(output))), nil
+			}
 			if c.aiProbeHook != nil {
 				return c.aiProbeHook(ctx, c.aiProbes)
 			}
@@ -442,15 +480,72 @@ func TestSearchPreflightPreservesTerminalAIProbeError(t *testing.T) {
 	}
 }
 
-func aiProbeResult(id, conversation, text string, active bool, length int) ([]byte, error) {
+func aiProbeResult(id, conversation, text string, active bool, length int, requestKeyword ...string) ([]byte, error) {
 	p := map[string]any{}
 	if id != "" {
 		key := map[byte]string{'r': "search_round_id", 'm': "user_message_id"}[id[0]]
 		p[key], p["active"], p["dom_ai_text_length"] = id[1:], active, length
 	}
 	if text != "" {
-		p["conversation_active"], p["conversation_complete"], p["conversation_finished"] = true, true, true
-		p["conversation_identity"], p["conversation_text"] = conversation, text
+		if id == "" && conversation == "" {
+			p["dom_ai_message_id"], p["dom_ai_text"], p["dom_ai_text_length"] = "fixture", text, len([]rune(text))
+		} else {
+			p["conversation_active"], p["conversation_complete"], p["conversation_finished"] = true, true, true
+			p["conversation_identity"], p["conversation_text"] = conversation, text
+		}
+	}
+	if len(requestKeyword) > 0 {
+		keyword := requestKeyword[0]
+		p["search_keyword"] = keyword
+		p["search_url"] = "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword)
+		p["trusted_ai_route"] = true
+		if p["conversation_active"] == true {
+			p["conversation_question"] = keyword
+		}
+	}
+	value, err := json.Marshal(p)
+	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
+}
+
+func aiProbeTimeoutResult(id, keyword string) ([]byte, error) {
+	p := map[string]any{
+		"conversation_active":   true,
+		"conversation_identity": id,
+		"conversation_timeout":  true,
+		"conversation_text":     "cached timeout body",
+		"search_keyword":        keyword,
+		"search_url":            "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword),
+		"trusted_ai_route":      true,
+		"conversation_question": keyword,
+	}
+	if id != "" {
+		key := map[byte]string{'r': "search_round_id", 'm': "user_message_id"}[id[0]]
+		p[key] = id[1:]
+	}
+	value, err := json.Marshal(p)
+	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
+}
+
+func aiProbeFallbackResult(keyword, roundID, conversationID, text string) ([]byte, error) {
+	p := map[string]any{
+		"search_round_id":           nil,
+		"user_message_id":           nil,
+		"search_keyword":            keyword,
+		"search_url":                "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword),
+		"trusted_ai_route":          true,
+		"conversation_active":       true,
+		"conversation_identity":     "r" + roundID,
+		"conversation_question":     keyword,
+		"conversation_round_id":     roundID,
+		"user_round_id":             roundID,
+		"ai_round_id":               roundID,
+		"conversation_id":           conversationID,
+		"user_conversation_id":      conversationID,
+		"ai_conversation_id":        conversationID,
+		"conversation_text":         text,
+		"conversation_complete":     true,
+		"conversation_finished":     true,
+		"conversation_timeout":      false,
 	}
 	value, err := json.Marshal(p)
 	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
@@ -775,6 +870,325 @@ func TestNormalizeAIResponsePrefersConversation(t *testing.T) {
 	}
 }
 
+func TestAIIdentityFallbackRequiresMatchingRequestAndSession(t *testing.T) {
+	base := aiStateProbe{
+		SearchRoundID:        json.RawMessage("null"),
+		UserMessageID:        json.RawMessage("null"),
+		SearchKeyword:        "露营",
+		SearchURL:            "https://www.xiaohongshu.com/search_result_ai?keyword=%25E9%259C%25B2%25E8%2590%25A5",
+		TrustedAIRoute:       true,
+		ConversationQuestion: "露营",
+		ConversationRoundID:  "round-1",
+		UserRoundID:          "round-1",
+		AIRoundID:            "round-1",
+		ConversationID:       "session-1",
+		UserConversationID:   "session-1",
+		AIConversationID:     "session-1",
+	}
+	if got := base.identity("露营"); got != "rround-1" {
+		t.Fatalf("valid fallback identity = %q", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		want  string
+		mutate func(*aiStateProbe)
+	}{
+		{"request keyword", "", func(p *aiStateProbe) { p.SearchKeyword = "别的" }},
+		{"URL keyword", "", func(p *aiStateProbe) { p.SearchURL = "https://www.xiaohongshu.com/search_result_ai?keyword=other" }},
+		{"triple-encoded URL", "", func(p *aiStateProbe) { p.SearchURL = "https://www.xiaohongshu.com/search_result_ai?keyword=%2525E9%25259C%2525B2%2525E8%252590%2525A5" }},
+		{"question", "", func(p *aiStateProbe) { p.ConversationQuestion = "别的" }},
+		{"untrusted route", "", func(p *aiStateProbe) { p.TrustedAIRoute = false }},
+		{"round mismatch", "", func(p *aiStateProbe) { p.AIRoundID = "round-2" }},
+		{"session mismatch", "", func(p *aiStateProbe) { p.AIConversationID = "session-2" }},
+		{"user session mismatch", "", func(p *aiStateProbe) { p.UserConversationID = "session-2" }},
+		{"missing round", "", func(p *aiStateProbe) { p.UserRoundID = "" }},
+		{"missing session", "", func(p *aiStateProbe) { p.UserConversationID = "" }},
+		{"missing explicit null", "", func(p *aiStateProbe) { p.SearchRoundID = nil }},
+		{"one strong ID", "mmessage-1", func(p *aiStateProbe) { p.UserMessageID = json.RawMessage(`"message-1"`) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := base
+			tc.mutate(&probe)
+			if got := probe.identity("露营"); got != tc.want {
+				t.Fatalf("identity = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAIStrongIdentityAcceptsMissingPiFields(t *testing.T) {
+	probe := aiStateProbe{
+		SearchRoundID:        json.RawMessage(`"round"`),
+		ConversationActive:   true,
+		ConversationIdentity: "rround",
+	}
+	if id := probe.identity("different"); id != "rround" || !probe.matchesConversationIdentity(id) {
+		t.Fatalf("single strong round ID required absent Pi fields: id=%q probe=%+v", id, probe)
+	}
+	probe.ConversationRoundID = "other"
+	if probe.matchesConversationIdentity("rround") {
+		t.Fatalf("explicit round contradiction was accepted: %+v", probe)
+	}
+	probe = aiStateProbe{
+		UserMessageID:             json.RawMessage(`"message"`),
+		ConversationActive:        true,
+		ConversationIdentity:      "rround",
+		ConversationUserMessageID: "message",
+		ConversationRoundID:      "round",
+	}
+	if id := probe.identity("different"); id != "mmessage" || !probe.matchesConversationIdentity(id) {
+		t.Fatalf("message ID was not checked independently of round ID: id=%q probe=%+v", id, probe)
+	}
+	probe.ConversationUserMessageID = ""
+	if probe.matchesConversationIdentity("mmessage") {
+		t.Fatal("round alone confirmed message identity")
+	}
+	probe.SearchRoundID = json.RawMessage(`"round"`)
+	probe.ConversationUserMessageID = "other"
+	if probe.matchesConversationIdentity("rround") {
+		t.Fatal("contradictory strong message ID accepted")
+	}
+}
+
+func TestAIMarkdownProjectionPreservesRawWhitespace(t *testing.T) {
+	probe := aiStateProbe{
+		ConversationActive:   true,
+		ConversationComplete: true,
+		ConversationFinished: true,
+		ConversationText:     "  answer\n",
+		AgentMarkdownText:    "  **first**\nsecond  ",
+	}
+	reply, pending := normalizeAIResponse(probe)
+	if pending || reply == nil || reply.Content != probe.ConversationText {
+		t.Fatalf("completed conversation whitespace changed: reply=%+v pending=%t", reply, pending)
+	}
+	probe.ConversationText = ""
+	reply, pending = normalizeAIResponse(probe)
+	if pending || reply == nil || reply.Content != probe.AgentMarkdownText {
+		t.Fatalf("completed markdown whitespace changed: reply=%+v pending=%t", reply, pending)
+	}
+	probe.ConversationFinished = false
+	if reply, pending := normalizeAIResponse(probe); !pending || reply != nil {
+		t.Fatalf("unfinished markdown escaped: reply=%+v pending=%t", reply, pending)
+	}
+	probe.ConversationFinished = true
+	probe.AgentMarkdownText = " \n  "
+	if reply, pending := normalizeAIResponse(probe); pending || reply != nil {
+		t.Fatalf("whitespace-only completion should be empty: reply=%+v pending=%t", reply, pending)
+	}
+	probe.ConversationTimeout = true
+	probe.ConversationText = "timed out body"
+	if reply, pending := normalizeAIResponse(probe); pending || reply != nil {
+		t.Fatalf("timed-out conversation escaped: reply=%+v pending=%t", reply, pending)
+	}
+}
+
+func TestAIStrongIdentityConflictIsExcluded(t *testing.T) {
+	client := &searchP0CDPClient{}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		if n == 1 {
+			return aiProbeResult("rstrong", "rother", "stale", false, 0, "露营")
+		}
+		if n == 2 {
+			return aiProbeResult("rother", "rstrong", "stale", false, 0, "露营")
+		}
+		return aiProbeResult("rstrong", "rstrong", "fresh", false, 0, "露营")
+	}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	block := &searchAIBlock{keyword: "露营"}
+	ctx := context.WithValue(context.Background(), searchAIKey{}, block)
+	probe, err := probeAIResponseState(ctx, page, nil, "", -1)
+	reply, _ := normalizeAIResponse(probe)
+	if err != nil || !probe.IdentityConflict || block.identity != "rstrong" || block.disabled ||
+		block.excluded["rstrong"] || !block.excluded["rother"] || reply != nil {
+		t.Fatalf("strong identity conflict was not rejected: probe=%+v block=%+v err=%v", probe, block, err)
+	}
+	probe, err = probeAIResponseState(ctx, page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || block.excluded["rstrong"] {
+		t.Fatalf("bound identity poisoned: %+v", block)
+	}
+	probe, err = probeAIResponseState(ctx, page, nil, "", -1)
+	reply, _ = normalizeAIResponse(probe)
+	if err != nil || probe.IdentityConflict || block.identity != "rstrong" || reply == nil || reply.Content != "fresh" {
+		t.Fatalf("verified strong identity did not recover: probe=%+v block=%+v reply=%+v err=%v", probe, block, reply, err)
+	}
+}
+
+func TestAIProbeExecutesProductionJSFixture(t *testing.T) {
+	client := &searchP0CDPClient{}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	keyword := "露营"
+	href := "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword)
+	kinds := []string{"", "base_deeplink", "thinking", "spark", "image", "unknown"}
+	sizes := []int{
+		-1, -2, -2, -2, -2, -2, -2, -3,
+		42, 42, 35, 2, 2, 36, 31, 20, 2, -4, 2, -5,
+		41, 22, 26, 2, -4, 2,
+		37, 23, 24, 16, 2, -4, 2,
+		30, 23, 24, 5, 2, -4, 2,
+		25, 23, 10, 2, 37, 26, 19, 2, -4, 2,
+		36, 27, 20, 2, -4, 2,
+		46, 28, 14, 2, -4, 2,
+		40, 36, 7, 2, -4, 2, 2,
+		-3, -3, -3, -3, -3, -3, -3,
+	}
+	elements := make([]any, 0, len(sizes))
+	parts := make([]string, 0, 52)
+	for i, n := range sizes {
+		kind, part := "markdown", "ignored"
+		if n < 0 {
+			kind = kinds[-n]
+		} else {
+			part = fmt.Sprintf("%02d", i) + strings.Repeat("x", n-2)
+			if n == 2 {
+				part = "\n\n"
+			}
+			parts = append(parts, part)
+		}
+		elements = append(elements, map[string]any{
+			"type": kind, "elementType": kind, "content": part,
+		})
+	}
+	wantMarkdown := strings.Join(parts, "")
+	makeState := func() map[string]any {
+		return map[string]any{
+			"search": map[string]any{
+				"searchKeyword": keyword,
+				"currentSearchRoundId": nil,
+				"currentUserMessageId":  nil,
+			},
+			"conversation": map[string]any{
+				"activeConversation": map[string]any{
+					"conversationId": "conv",
+					"rounds": []any{map[string]any{
+						"roundId": "round",
+						"userMessage": map[string]any{"msgId": "msg", "roundId": "round", "conversationId": "conv", "text": keyword},
+						"aiMessage":  map[string]any{"roundId": "round", "conversationId": "conv", "text": "", "isFinished": true, "isTimeout": false, "agentElements": elements},
+						"isComplete": true,
+					}},
+				},
+			},
+		}
+	}
+	setFixture := func(state map[string]any, location string) {
+		t.Helper()
+		raw, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.aiStateFixture = raw
+		client.aiFixtureHref = location
+	}
+	block := &searchAIBlock{keyword: keyword}
+	ctx := context.WithValue(context.Background(), searchAIKey{}, block)
+	state := makeState()
+	setFixture(state, href)
+	probe, err := probeAIResponseState(ctx, page, nil, "", -1)
+	reply, pending := normalizeAIResponse(probe)
+	if err != nil || probe.IdentityConflict || probe.identity(keyword) != "rround" || probe.ConversationUserMessageID != "msg" ||
+		len(elements) != 76 || len(parts) != 52 || len(wantMarkdown) != 911 || reply == nil || pending || reply.Content != wantMarkdown {
+		t.Fatalf("production JS fixture mismatch: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
+	}
+	preSearch, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1)
+	if err != nil || !preSearch.ConversationActive || preSearch.ConversationText != "" || preSearch.AgentMarkdownText != "" {
+		t.Fatalf("pre-search fixture read body: probe=%+v err=%v", preSearch, err)
+	}
+
+	state = makeState()
+	search := state["search"].(map[string]any)
+	search["currentUserMessageId"] = "msg"
+	round := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+	delete(round, "roundId")
+	round["id"] = "round"
+	delete(round["userMessage"].(map[string]any), "msgId")
+	round["userMessageId"] = "msg"
+	setFixture(state, href)
+	block = &searchAIBlock{keyword: keyword}
+	probe, err = probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || probe.IdentityConflict || probe.identity(keyword) != "mmsg" || probe.ConversationUserMessageID != "msg" {
+		t.Fatalf("message identity or legacy aliases mismatched: probe=%+v err=%v", probe, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		href  string
+		mutate func(map[string]any)
+	}{
+		{"search round mismatch", href, func(state map[string]any) {
+			state["search"].(map[string]any)["currentSearchRoundId"] = "other-round"
+		}},
+		{"message mismatch with round present", href, func(state map[string]any) {
+			state["search"].(map[string]any)["currentUserMessageId"] = "other-message"
+		}},
+		{"AI round mismatch", href, func(state map[string]any) {
+			r := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+			r["aiMessage"].(map[string]any)["roundId"] = "other-round"
+		}},
+		{"conversation mismatch", href, func(state map[string]any) {
+			r := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+			r["aiMessage"].(map[string]any)["conversationId"] = "other-conversation"
+		}},
+		{"question mismatch", href, func(state map[string]any) {
+			r := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+			r["userMessage"].(map[string]any)["text"] = "别的"
+		}},
+		{"URL keyword mismatch", "https://www.xiaohongshu.com/search_result_ai?keyword=other", func(map[string]any) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := makeState()
+			tc.mutate(state)
+			setFixture(state, tc.href)
+			block := &searchAIBlock{keyword: keyword}
+			probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+			reply, pending := normalizeAIResponse(probe)
+			if err != nil || !probe.IdentityConflict || reply != nil || pending {
+				t.Fatalf("conflicting fixture escaped: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
+			}
+		})
+	}
+
+	state = makeState()
+	search = state["search"].(map[string]any)
+	delete(search, "currentSearchRoundId")
+	delete(search, "currentUserMessageId")
+	setFixture(state, href)
+	block = &searchAIBlock{keyword: keyword}
+	probe, err = probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict {
+		t.Fatalf("missing explicit null IDs were accepted: probe=%+v err=%v", probe, err)
+	}
+
+	state = makeState()
+	round = state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+	aiMessage := round["aiMessage"].(map[string]any)
+	aiMessage["agentElements"] = []any{}
+	aiMessage["text"] = strings.Repeat("文", 2999) + "😀尾"
+	setFixture(state, href)
+	block = &searchAIBlock{keyword: keyword}
+	probe, err = probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	if err != nil || probe.IdentityConflict || len([]rune(probe.ConversationText)) != 2999 || strings.HasSuffix(probe.ConversationText, "😀") {
+		t.Fatalf("Unicode fixture boundary mismatch: text length=%d probe=%+v err=%v", len([]rune(probe.ConversationText)), probe, err)
+	}
+	aiMessage["text"] = "unfinished"
+	aiMessage["isFinished"] = false
+	round["isComplete"] = false
+	setFixture(state, href)
+	probe, err = probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, &searchAIBlock{keyword: keyword}), page, nil, "", -1)
+	reply, pending = normalizeAIResponse(probe)
+	if err != nil || probe.IdentityConflict || reply == nil || !pending || !reply.HasMore {
+		t.Fatalf("unfinished fixture escaped pending state: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
+	}
+	aiMessage["isTimeout"] = true
+	setFixture(state, href)
+	probe, err = probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, &searchAIBlock{keyword: keyword}), page, nil, "", -1)
+	reply, pending = normalizeAIResponse(probe)
+	if err != nil || !probe.ConversationTimeout || reply != nil || pending {
+		t.Fatalf("timeout fixture returned cached content: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
+	}
+}
+
 func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
 	client := &searchP0CDPClient{}
 	rawPage, _ := newSearchP0Element(t, client)
@@ -790,22 +1204,25 @@ func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
 	if !strings.HasSuffix(expression, ", true)") {
 		t.Fatalf("预采集未启用精简模式: %s", expression)
 	}
-	guardAt := strings.Index(expression, "if (roots.length === 0 && domAI.textLength === 0) return JSON.stringify({});")
 	conversationAt := strings.Index(expression, "const conversation = (() => {")
-	if guardAt < 0 || conversationAt <= guardAt {
-		t.Fatalf("预采集缺少空身份早退或仍先读取 conversation: %s", expression)
+	preSearchAt := strings.Index(expression, "if (preSearch) {")
+	if conversationAt < 0 || preSearchAt <= conversationAt {
+		t.Fatalf("预采集缺少旧轮身份元数据: %s", expression)
 	}
-	for _, field := range []string{"active:", "search_round_id:", "user_message_id:", "dom_ai_message_id:", "dom_ai_text_length:"} {
-		if !strings.Contains(expression[:conversationAt], field) {
-			t.Fatalf("预采集身份快照缺少 %q", field)
+	for _, field := range []string{"conversation_question:", "conversation_round_id:", "user_round_id:", "ai_round_id:", "conversation_id:", "user_conversation_id:", "ai_conversation_id:"} {
+		if !strings.Contains(expression[conversationAt:preSearchAt], field) {
+			t.Fatalf("预采集缺少 %q", field)
 		}
 	}
-	preSearchAt := strings.Index(expression, "if (preSearch) {")
-	if preSearchAt < 0 {
-		t.Fatal("缺少预采集分支")
+	if !strings.Contains(expression[preSearchAt:], "search_round_id:") || !strings.Contains(expression[preSearchAt:], "user_message_id:") {
+		t.Fatal("预采集缺少强身份快照")
 	}
-	for _, field := range []string{"conversation_text:", "onebox_info:", "dqa_instant_elements:", "dom_ai_text:"} {
-		if strings.Contains(expression[preSearchAt:conversationAt], field) {
+	fullPayloadAt := strings.Index(expression, "conversation_text: conversation.text")
+	if fullPayloadAt <= preSearchAt {
+		t.Fatal("完整正文路径未保留")
+	}
+	for _, field := range []string{"conversation_text:", "agent_markdown_text:", "onebox_info:", "dqa_instant_elements:", "dom_ai_text:"} {
+		if strings.Contains(expression[preSearchAt:fullPayloadAt], field) {
 			t.Fatalf("预采集分支不应读取 %q", field)
 		}
 	}
@@ -828,7 +1245,7 @@ func TestFullAIProbeRetainsSummaryPayload(t *testing.T) {
 	}
 	for _, field := range []string{
 		"conversation_active:", "conversation_text:", "conversation_complete:", "conversation_finished:",
-		"onebox_info:", "dqa_instant_elements:", "dom_ai_text:",
+		"conversation_timeout:", "agent_markdown_text:", "onebox_info:", "dqa_instant_elements:", "dom_ai_text:",
 	} {
 		if !strings.Contains(expression, field) {
 			t.Fatalf("完整读取探针缺少 %q", field)
