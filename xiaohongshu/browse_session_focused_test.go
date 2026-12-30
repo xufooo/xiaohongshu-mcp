@@ -594,6 +594,9 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 		{"new round", "rold", "rnew", "rnew", "new", "reply", true, 0},
 		{"new message", "mold", "mnew", "mnew", "new", "reply", true, 0},
 		{"first reply", "", "", "", "new", "reply", false, 0},
+		{"first bound reply", "", "rnew", "rnew", "new", "reply", false, 0},
+		{"first conflicting reply", "", "rnew", "rold", "old", "late", false, 0},
+		{"first delayed conversation", "", "rnew", "", "", "late", false, 0},
 		{"first empty", "", "", "", "", "empty", false, 0},
 		{"late stale", "rold", "rnew", "rold", "old", "late", true, 0},
 		{"late absent", "rold", "rnew", "", "", "late", true, 0},
@@ -629,7 +632,7 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 				slices.Contains(s.Guidance("", nil).AvailableTools, "get_ai_summary") == (tc.want == "blocked") {
 				t.Fatalf("result=%v err=%v probes=%d block=%+v", got, err, client.aiProbes, block)
 			}
-			if tc.want == "blocked" || tc.want == "late" {
+			if tc.want == "blocked" || tc.want == "late" || (tc.before == "" && tc.after != "" && tc.want == "reply") {
 				if summary, err := s.AISummary(ctx); err == nil || summary != nil || len(s.opToken) != 1 || (tc.want == "blocked" && client.aiProbes != 2) {
 					t.Fatalf("stale summary=%v err=%v probes=%d", summary, err, client.aiProbes)
 				}
@@ -643,6 +646,197 @@ func TestSearchBatchNormalSnapshotIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAISummaryPendingThenComplete(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+	s := newFocusedSearchBatchSession(t, client)
+	s.mu.Lock()
+	s.searchKeyword, s.results, s.nextResultIndex = "", nil, 0
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		client.searchKeyword = "new"
+		return aiProbeResult("", "", "", false, 0)
+	}
+	if _, _, _, err := s.SearchBatchWithAI(ctx, "new", nil, nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	refresh, cancelRefresh := context.WithCancel(ctx)
+	defer cancelRefresh()
+	previous := s.evalJS
+	s.evalJS = func(context.Context, *hrod.Page, string) (*proto.RuntimeRemoteObject, error) {
+		cancelRefresh()
+		return nil, context.Canceled
+	}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		return aiProbeResult("rdiscard", "rdiscard", "discard", false, 0)
+	}
+	if discarded, err := s.AISummary(refresh); !errors.Is(err, context.Canceled) || discarded != nil || len(s.opToken) != 1 {
+		t.Fatalf("discarded=%+v err=%v", discarded, err)
+	}
+	s.evalJS = previous
+	s.mu.Lock()
+	bound := s.aiBlock.identity
+	s.mu.Unlock()
+	if bound != "" {
+		t.Fatalf("canceled refresh committed %q", bound)
+	}
+	first := true
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		if first {
+			first = false
+			data, err := aiProbeResult("rnew", "rnew", "未完", false, 0)
+			return []byte(strings.Replace(string(data), `conversation_finished\":true`, `conversation_finished\":false`, 1)), err
+		}
+		return aiProbeResult("rold", "rold", "old", false, 0)
+	}
+	if got, err := s.AISummary(ctx); !errors.Is(err, errAIUnconfirmed) || got != nil {
+		t.Fatalf("changed round=%+v err=%v", got, err)
+	}
+	if got, err := s.AISummary(ctx); err == nil || got != nil {
+		t.Fatalf("replayed round=%+v err=%v", got, err)
+	}
+	s.mu.Lock()
+	s.aiBlock = searchAIBlock{}
+	s.mu.Unlock()
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		return aiProbeResult("rnew", "", "", false, 0)
+	}
+	if got, err := s.AISummary(ctx); !errors.Is(err, errAIUnconfirmed) || got != nil {
+		t.Fatalf("unconfirmed=%+v err=%v", got, err)
+	}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		return aiProbeResult("rold", "rold", "old", false, 0)
+	}
+	if got, err := s.AISummary(ctx); err == nil || got != nil {
+		t.Fatalf("unexpected old round=%+v err=%v", got, err)
+	}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		data, err := aiProbeResult("rnew", "rnew", "未完", false, 0)
+		return []byte(strings.Replace(string(data), `conversation_finished\":true`, `conversation_finished\":false`, 1)), err
+	}
+	got, err := s.AISummary(ctx)
+	if err != nil || got == nil || !got.Pending || got.Received != 2 || got.Content != "" || got.Length != 0 || len(s.opToken) != 1 {
+		t.Fatalf("pending=%+v err=%v", got, err)
+	}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		return aiProbeResult("rold", "rold", "旧", false, 0)
+	}
+	if stale, err := s.AISummary(ctx); err == nil || stale != nil || len(s.opToken) != 1 {
+		t.Fatalf("stale=%+v err=%v", stale, err)
+	}
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		stop()
+		return nil, context.Canceled
+	}
+	if canceled, err := s.AISummary(child); !errors.Is(err, context.Canceled) || canceled != nil || len(s.opToken) != 1 {
+		t.Fatalf("canceled=%+v err=%v", canceled, err)
+	}
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		return aiProbeResult("rnew", "rnew", "完成", false, 0)
+	}
+	got, err = s.AISummary(ctx)
+	if err != nil || got == nil || got.Pending || got.Content != "完成" || got.Length != 2 || len(s.opToken) != 1 {
+		t.Fatalf("complete=%+v err=%v", got, err)
+	}
+}
+
+func TestAISummaryEmptyCompletionRetainsRound(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+	s := newFocusedSearchBatchSession(t, client)
+	s.mu.Lock()
+	s.searchKeyword = "old"
+	s.mu.Unlock()
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		switch n {
+		case 1:
+			return aiProbeResult("rnew", "rnew", " ", false, 0)
+		case 2:
+			return aiProbeResult("rold", "rold", "old", false, 0)
+		}
+		return aiProbeResult("rnew", "rnew", "new", false, 0)
+	}
+	for i := 0; i < 2; i++ {
+		if got, err := s.AISummary(context.Background()); err == nil || got != nil {
+			t.Fatalf("probe=%d got=%v err=%v", i, got, err)
+		}
+	}
+	if got, err := s.AISummary(context.Background()); err != nil || got == nil || got.Content != "new" {
+		t.Fatalf("got=%v err=%v", got, err)
+	}
+}
+
+func TestAISearchExcludesEarlierSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		final string
+		fail  bool
+	}{{"rB", false}, {"rD", false}, {"rB", true}, {"rD", true}} {
+		final := tc.final
+		client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+		s := newFocusedSearchBatchSession(t, client)
+		s.mu.Lock()
+		s.aiBlock = searchAIBlock{identity: "rA"}
+		s.mu.Unlock()
+		client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+			switch n {
+			case 1:
+				client.searchKeyword = "new"
+				return aiProbeResult("rB", "", "", true, 0)
+			case 2:
+				return aiProbeResult("rC", "rC", "C", false, 0)
+			case 3:
+				client.searchKeyword = "next"
+				return aiProbeResult("rC", "", "", true, 0)
+			}
+			return aiProbeResult(final, final, final, false, 0)
+		}
+		if tc.fail {
+			client.endSignalErr = context.DeadlineExceeded
+		}
+		got, cursor, more, err := s.SearchBatchWithAI(context.Background(), "new", nil, nil, 50)
+		if tc.fail {
+			if !errors.Is(err, context.DeadlineExceeded) || got.AIChat != nil || got.Feeds != nil || cursor != nil || more || client.aiProbes != 2 {
+				t.Fatalf("failed search=%v cursor=%v err=%v", got, cursor, err)
+			}
+			client.endSignalErr = nil
+		} else if err != nil || got.AIChat == nil || got.AIChat.Content != "C" {
+			t.Fatalf("first=%v err=%v", got, err)
+		}
+		got, _, _, err = s.SearchBatchWithAI(context.Background(), "next", nil, nil, 1)
+		if err != nil || client.aiProbes != 4 || (got.AIChat != nil) != (final == "rD") || (got.AIChat != nil && got.AIChat.Content != final) {
+			t.Fatalf("final=%s got=%v err=%v", final, got, err)
+		}
+	}
+}
+
+func TestAISearchRejectsPreviouslyBoundRound(t *testing.T) {
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: "old"}
+	s := newFocusedSearchBatchSession(t, client)
+	s.mu.Lock()
+	s.aiBlock = searchAIBlock{identity: "rA"}
+	s.mu.Unlock()
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		if n == 1 || n == 3 {
+			client.searchKeyword = map[int]string{1: "new", 3: "next"}[n]
+			return aiProbeResult("rB", "", "", true, 0)
+		}
+		if n == 2 {
+			return aiProbeResult("rB", "rB", "stale", false, 0)
+		}
+		return aiProbeResult("rA", "rA", "stale", false, 0)
+	}
+	got, _, _, err := s.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || got.AIChat != nil || len(got.Feeds) != 1 || client.aiProbes != 2 {
+		t.Fatalf("result=%v err=%v probes=%d", got, err, client.aiProbes)
+	}
+	got, _, _, err = s.SearchBatchWithAI(context.Background(), "next", nil, nil, 1)
+	if err != nil || got.AIChat != nil || len(got.Feeds) != 1 || client.aiProbes != 4 {
+		t.Fatalf("repeated switch result=%v err=%v probes=%d", got, err, client.aiProbes)
 	}
 }
 

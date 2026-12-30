@@ -1013,12 +1013,13 @@ func (s *BrowseSession) ListFeeds(ctx context.Context) ([]Feed, error) {
 type searchAIBlock struct {
 	disabled bool
 	identity string
+	excluded map[string]bool
 }
 
 type searchAIKey struct{}
 
 func (b *searchAIBlock) accept(id string) bool {
-	if b.disabled && b.identity != "" && id != "" && id[0] == b.identity[0] && id != b.identity {
+	if b.disabled && b.identity != "" && id != "" && id[0] == b.identity[0] && id != b.identity && !b.excluded[id] {
 		b.identity, b.disabled = id, false
 	}
 	return !b.disabled && id == b.identity
@@ -1107,7 +1108,8 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if block.disabled {
+			if block.disabled || block.identity != s.aiBlock.identity {
+				block.disabled = true
 				s.aiBlock = block
 			}
 			if s.searchKeyword != "" && s.searchKeyword != keyword {
@@ -3304,17 +3306,33 @@ func (s *BrowseSession) semanticResultsLocked() []BrowseSessionResult {
 // AISummary 读取当前搜索页的 AI 总结（问点点 / AI 搜索答案）。
 // 页面自己在 state 里带完成标志（round.isComplete / aiMessage.isFinished），所以这里是条件等待：
 // 生成完就返回，页面没有 AI 会话则立刻如实报错。
-func (s *BrowseSession) AISummary(ctx context.Context) (*AISummaryResponse, error) {
+func (s *BrowseSession) AISummary(ctx context.Context) (result *AISummaryResponse, err error) {
 	opCtx, err := s.beginLockedOperation(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { s.finishOperation(err) }()
+	var block searchAIBlock
+	defer func() {
+		defer s.releaseOperation()
+		s.endOperation(err)
+		if IsFatalRendererError(err) || (result == nil && err == nil) {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if opCtx.Err() != nil {
+			result, err = nil, opCtx.Err()
+			return
+		}
+		if !s.closed && s.aiBlock.identity == "" && block.identity != "" && !block.disabled {
+			s.aiBlock = block
+		}
+	}()
 
 	s.mu.Lock()
 	page := s.page
 	keyword := s.searchKeyword
-	block := s.aiBlock
+	block = s.aiBlock
 	s.mu.Unlock()
 	if keyword == "" || block.disabled {
 		return nil, fmt.Errorf("当前搜索没有可确认来源的 AI 总结")
@@ -3323,9 +3341,27 @@ func (s *BrowseSession) AISummary(ctx context.Context) (*AISummaryResponse, erro
 		return nil, fmt.Errorf("browse session 页面不存在: %s", s.id)
 	}
 
+	target, err := pageTargetInfo(opCtx, page.Context(opCtx))
+	if err != nil {
+		return nil, err
+	}
+	if !matchesSearchCursorURL(target.URL, keyword) {
+		return nil, errors.New("AI 总结页面不再匹配搜索")
+	}
 	reply, err := readAISummaryFromState(context.WithValue(opCtx, searchAIKey{}, &block), page)
 	if err != nil {
 		return nil, err
+	}
+	if err := opCtx.Err(); err != nil {
+		return nil, err
+	}
+	if reply.HasMore {
+		return &AISummaryResponse{
+			SessionID: s.id,
+			Keyword:   keyword,
+			Pending:   true,
+			Received:  len([]rune(reply.Content)),
+		}, nil
 	}
 	return &AISummaryResponse{
 		SessionID: s.id,
@@ -3337,6 +3373,8 @@ func (s *BrowseSession) AISummary(ctx context.Context) (*AISummaryResponse, erro
 
 // AISummaryResponse 是 AI 总结的返回结构。
 type AISummaryResponse struct {
+	Pending   bool   `json:"pending,omitempty"`
+	Received  int    `json:"received,omitempty"`
 	SessionID string `json:"session_id"`
 	Keyword   string `json:"keyword,omitempty"`
 	Content   string `json:"content"`

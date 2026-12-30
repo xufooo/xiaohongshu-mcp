@@ -1055,6 +1055,13 @@ func (s *AppServer) handleSessionAISummary(ctx context.Context, args BrowseSessi
 	if err != nil {
 		return sessionMCPErrorFromErr("读取AI总结失败", err, sessionNextStepState(args.SessionID))
 	}
+	if result.Pending {
+		return s.sessionToolResultPaged(args.SessionID, "get_ai_summary", result, &xiaohongshu.NextStep{
+			Tool:   "get_ai_summary",
+			Args:   map[string]any{"session_id": args.SessionID},
+			Reason: "AI 总结仍在生成，保持当前搜索页，稍后续读",
+		})
+	}
 	return s.sessionToolResult(args.SessionID, "get_ai_summary", result)
 }
 

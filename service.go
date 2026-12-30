@@ -1698,7 +1698,7 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 
 	// The reusable-session path already returned above. Initialize the new target.
 	phase = "ensure_ready"
-	evidence, err = xiaohongshu.EnsureStartPage(page.Context(ctx))
+	evidence, err = xiaohongshu.InitializeNewStartPage(page.Context(ctx))
 	if err != nil {
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
 		return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)

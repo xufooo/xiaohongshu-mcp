@@ -159,6 +159,12 @@ func (e StartPageEvidence) String() string {
 	return fmt.Sprintf("step=%s navigate_called=%t last_sample=%s stable_passed=%t", e.step, e.navigateCalled, e.lastSample, e.stablePassed)
 }
 
+func InitializeNewStartPage(page *hrod.Page) (StartPageEvidence, error) {
+	e := StartPageEvidence{step: "navigate"}
+	err := navigateAndWaitReady(page, ExploreURL, XHSReadyHomeSearch, 0, &e)
+	return e, err
+}
+
 func EnsureStartPage(page *hrod.Page) (StartPageEvidence, error) {
 	e := StartPageEvidence{step: "route_check"}
 	err := ensureReadyOn(page, ExploreURL, XHSReadyHomeSearch, 0, &e)
@@ -220,9 +226,14 @@ func ensureReadyOn(page *hrod.Page, target string, kind XHSReadyKind, timeout ti
 			return nil
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	return navigateAndWaitReady(page, target, kind, timeout, e)
+}
+
+func navigateAndWaitReady(page *hrod.Page, target string, kind XHSReadyKind, timeout time.Duration, e *StartPageEvidence) error {
+	if err := page.Rod.GetContext().Err(); err != nil {
 		return err
 	}
+	pageID := page.Rod.TargetID
 	if e != nil {
 		*e = StartPageEvidence{step: "navigate", navigateCalled: true}
 	}

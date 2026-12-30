@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"sort"
 	"strings"
@@ -278,6 +279,12 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 		return SearchPageResult{}, err
 	}
 	if !currentSearch {
+		excluded := make(map[string]bool, len(block.excluded)+2)
+		maps.Copy(excluded, block.excluded)
+		block.excluded = excluded
+		if block.identity != "" {
+			excluded[block.identity] = true
+		}
 		phase = timing.start()
 		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, nil, "", -1)
 		timing.elapsed("ai_snapshot_ms", phase)
@@ -285,13 +292,16 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 			return SearchPageResult{}, ctx.Err()
 		}
 		if errors.Unwrap(err) == errSnapshotDeadline {
-			*block = searchAIBlock{disabled: true}
+			block.disabled, block.identity = true, ""
 		} else if err != nil {
 			return SearchPageResult{}, err
 		} else {
 			previousAIState = &probe
 			if id := probe.identity(); id != "" || block.disabled || block.identity != "" {
-				*block = searchAIBlock{disabled: true, identity: id}
+				if id != "" {
+					excluded[id] = true
+				}
+				block.disabled, block.identity = true, id
 			}
 		}
 	}
@@ -1426,9 +1436,14 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 	if err := json.Unmarshal([]byte(result.Value.Str()), &probe); err != nil {
 		return aiStateProbe{}, fmt.Errorf("解析搜索页 AI 状态失败: %w", err)
 	}
-	if block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock); block != nil && block.identity != "" &&
-		(!block.accept(probe.identity()) || !probe.ConversationActive || probe.ConversationIdentity != block.identity) {
-		return aiStateProbe{}, nil
+	if block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock); block != nil {
+		id := probe.identity()
+		if !preSearch && block.identity == "" && !block.disabled && id != "" {
+			block.identity = id
+		}
+		if block.identity != "" && (!block.accept(id) || !probe.ConversationActive || probe.ConversationIdentity != block.identity) {
+			return aiStateProbe{}, nil
+		}
 	}
 	return probe, nil
 }

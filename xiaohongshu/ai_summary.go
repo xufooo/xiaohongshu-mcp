@@ -9,6 +9,8 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
+var errAIUnconfirmed = errors.New("当前搜索轮次尚无匹配的 AI 会话")
+
 // AI 总结（搜索页的「问点点」/ AI 搜索答案）。
 //
 // 实测（search_result_ai）：AI 答案与完成标志都在页面 state 的
@@ -24,10 +26,14 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 	var lastErr error
 
 	counter := &evalTimeoutCounter{}
+	block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock)
+	unbound := block != nil && block.identity == ""
 	err := waitForCondition(waitRound{
-		Kind: "ai_summary",
-		Page: page,
+		Kind:    "ai_summary",
+		Page:    page.Context(ctx),
+		Ceiling: aiResponseWaitTimeout,
 		Probe: func() (string, bool, error) {
+			last = nil
 			probe, err := probeAIResponseState(ctx, page, counter, "", -1)
 			if err != nil {
 				lastErr = err
@@ -35,22 +41,34 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 			}
 			lastErr = nil
 			if !probe.ConversationActive {
+				if unbound && block.identity != "" {
+					return "", false, fatalWait(errAIUnconfirmed)
+				}
 				// 普通搜索页没有 AI 会话：等下去也不会出现，立刻如实报错。
 				return "", false, fatalWait(errors.New("当前搜索页没有 AI 总结（该关键词未触发 AI 回复）"))
 			}
+			id := probe.identity()
+			if block == nil || id == "" || id != probe.ConversationIdentity || (block.identity != "" && block.identity != id) {
+				return "", false, fatalWait(errors.New("无法确认 AI 总结所属搜索轮次"))
+			}
+			block.identity = id
 			reply, pending := normalizeAIResponse(probe)
+			if pending {
+				last = &AIChatReply{Content: strings.TrimSpace(probe.ConversationText), HasMore: true}
+				return "", false, nil
+			}
 			if reply == nil {
-				return "", false, errors.New("AI 总结尚未生成内容")
+				return "", false, fatalWait(errors.New("AI 总结已结束但正文为空"))
 			}
 			last = reply
-			return reply.Content, !pending, nil
+			return reply.Content, true, nil
 		},
 		OnExhausted: func() error {
 			if lastErr != nil {
 				return fmt.Errorf("等待 AI 总结失败: %w", lastErr)
 			}
-			if last != nil {
-				return fmt.Errorf("AI 总结生成超时（已收到 %d 字）", len([]rune(last.Content)))
+			if last != nil && last.HasMore {
+				return nil
 			}
 			return errors.New("AI 总结生成超时")
 		},
@@ -61,7 +79,6 @@ func readAISummaryFromState(ctx context.Context, page *hrod.Page) (*AIChatReply,
 	if last == nil {
 		return nil, errors.New("AI 总结为空")
 	}
-	last.HasMore = false
 	last.Content = strings.TrimSpace(last.Content)
 	return last, nil
 }

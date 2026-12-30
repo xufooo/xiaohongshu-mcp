@@ -31,11 +31,19 @@ type serviceTargetCancelClient struct {
 func (c *serviceTargetCancelClient) Event() <-chan *cdp.Event { return nil }
 
 func (c *serviceTargetCancelClient) Call(ctx context.Context, sessionID, method string, params interface{}) ([]byte, error) {
+	if c.method == "Page.navigate" && method == "Target.getTargetInfo" && c.calls.Load() == 0 {
+		return nil, errors.New("unexpected target preflight before navigation")
+	}
 	if method == c.method {
-		if sessionID != "" {
+		if method != "Page.navigate" && sessionID != "" {
 			return nil, fmt.Errorf("expected browser-level target query: session=%q", sessionID)
 		}
 		switch method {
+		case "Page.navigate":
+			request, ok := params.(proto.PageNavigate)
+			if !ok || sessionID == "" || request.URL != xiaohongshu.ExploreURL {
+				return nil, errors.New("expected page navigation to explore")
+			}
 		case "Target.getTargetInfo":
 			request, ok := params.(proto.TargetGetTargetInfo)
 			if !ok || request.TargetID == "" {
@@ -126,9 +134,8 @@ func cancelEnteredServiceTarget(t *testing.T, gate *serviceTargetCancelClient, c
 	}
 }
 
-func TestCreateBrowseSessionOnURLCancellationReturnsGateAndLease(t *testing.T) {
-	// The first explicit browser-level getTargetInfo is onURL.
-	service, manager, seed, gate := newServiceTargetCancelFixture(t, "Target.getTargetInfo")
+func TestCreateBrowseSessionNavigationCancellationReturnsGateAndLease(t *testing.T) {
+	service, manager, seed, gate := newServiceTargetCancelFixture(t, "Page.navigate")
 	lifetime := seed.Browser().Rod().Rod().GetContext()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

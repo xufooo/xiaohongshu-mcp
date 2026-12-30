@@ -463,7 +463,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "get_ai_summary",
-			Description: "读取当前搜索页的 AI 总结（小红书「问点点」/ AI 搜索答案，正文可能上千字）。AI 答案在笔记就绪之后才开始流式生成，本工具按页面自己的完成标志等它生成完再返回；页面没有 AI 会话（该关键词未触发 AI 回复）时立刻如实报错。search_feeds 响应里带 ai_chat 说明已就绪，可直接用",
+			Description: "读取当前搜索页的 AI 总结。pending=true 表示仍在生成，received 为已收到字数（缺省为零），不是最终答案；保持当前搜索页，稍后用同一 session_id 再调用 get_ai_summary，不要重新搜索。仅完成后返回正文。未触发 AI 会话时报错。",
 			Annotations: &mcp.ToolAnnotations{
 				Title:        "Get AI Summary",
 				ReadOnlyHint: true,
