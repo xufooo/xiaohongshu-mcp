@@ -23,12 +23,16 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
-const aiProbeNodeRunner = `const {expr,state,href,input} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const aiProbeNodeRunner = `const {expr,state,href,input,selected} = JSON.parse(require("fs").readFileSync(0,"utf8"))
 const searchInput = {isConnected:true,value:input,innerText:input,textContent:input,select:()=>{}}
 const value = require("vm").runInNewContext(expr, {
   URL, location:{href},
   window:{__INITIAL_STATE__:state},
-  document:{activeElement:searchInput,querySelectorAll:()=>[],querySelector:(selector)=>String(selector).toLowerCase().includes("search")?searchInput:null,execCommand:()=>true}
+  document:{activeElement:searchInput,querySelectorAll:()=>[],querySelector:(selector)=>{
+    const text = String(selector)
+    if (text.includes('data-xhs-mcp-search-input="selected"')) return selected?searchInput:null
+    return text.toLowerCase().includes("search")?searchInput:null
+  },execCommand:()=>true}
 })
 process.stdout.write(value)`
 
@@ -62,18 +66,19 @@ type searchP0CDPClient struct {
 	searchResultFixture  json.RawMessage
 	searchFixtureHref    string
 	searchResultHref     string
-	searchFixtureInput   string
-	searchResultInput    string
-	searchBaselineProbes int
-	searchKeywordOnInput string
-	searchInputCleared   bool
-	endSignalErr         error
-	aiProbes             int
-	aiProbeExpressions   []string
-	targetCalls          int
-	targetErrAt          int
-	targetErr            error
-	navigateErr          error
+	searchFixtureInput      string
+	searchResultInput       string
+	searchFixtureUnselected bool
+	searchBaselineProbes    int
+	searchKeywordOnInput    string
+	searchInputCleared      bool
+	endSignalErr            error
+	aiProbes                int
+	aiProbeExpressions      []string
+	targetCalls             int
+	targetErrAt             int
+	targetErr               error
+	navigateErr             error
 }
 
 func (c *searchP0CDPClient) Event() <-chan *cdp.Event {
@@ -197,15 +202,17 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		case len(c.searchStateFixture) > 0 && strings.Contains(request.Expression, "trusted_search_route"):
 			c.searchBaselineProbes++
 			state, href, inputValue := c.searchStateFixture, c.searchFixtureHref, c.searchFixtureInput
+			selected := !c.searchFixtureUnselected
 			if c.searchBaselineProbes > 1 && len(c.searchResultFixture) > 0 {
 				state, href, inputValue = c.searchResultFixture, c.searchResultHref, c.searchResultInput
 			}
 			input, err := json.Marshal(struct {
-				Expr  string          `json:"expr"`
-				State json.RawMessage `json:"state"`
-				Href  string          `json:"href"`
-				Input string          `json:"input"`
-			}{request.Expression, state, href, inputValue})
+				Expr     string          `json:"expr"`
+				State    json.RawMessage `json:"state"`
+				Href     string          `json:"href"`
+				Input    string          `json:"input"`
+				Selected bool            `json:"selected"`
+			}{request.Expression, state, href, inputValue, selected})
 			if err != nil {
 				return nil, err
 			}
@@ -1340,7 +1347,7 @@ func TestFirstSearchWaitTiming(t *testing.T) {
 	counter := &evalTimeoutCounter{}
 	before := WaitStatsSnapshot()["search_results"].Count
 	collections := client.collections
-	baseline, err := captureSearchResultsBaseline(ctx, page, counter)
+	baseline, err := captureSearchResultsBaseline(ctx, page, counter, "")
 	if !errors.Is(err, context.DeadlineExceeded) || timing.fields["baseline_ms"] == nil || timing.fields["results_wait_ms"] != nil {
 		t.Fatalf("baseline: %v %v", timing.fields, err)
 	}
@@ -1462,7 +1469,7 @@ func TestVerifiedSearchBaselineRequiresCompleteIdentityAndRequest(t *testing.T) 
 	base := searchResultsKeywordProbe{
 		TrustedSearchPage: true, SearchURL: "https://www.xiaohongshu.com/search_result_ai?keyword=old", ProjectedSearchKeyword: "old",
 		HasInitialState: true, HasSearchState: true, HasSearchInput: true,
-		HasStateKeyword: true, StateKeyword: "old", HasURLKeyword: true, URLKeyword: "old", InputKeyword: "old",
+		HasStateKeyword: true, StateKeyword: "old", HasURLKeyword: true, URLKeyword: "old", InputKeyword: "old", InputMatchesState: true,
 		IdentityProjectionComplete: true, HasAIHistory: true, IdentityAliases: []string{"rold", "mold"},
 	}
 	if !isVerifiedSearchIdentityBaseline(base) {
@@ -1475,7 +1482,7 @@ func TestVerifiedSearchBaselineRequiresCompleteIdentityAndRequest(t *testing.T) 
 		{"untrusted route", func(p *searchResultsKeywordProbe) { p.TrustedSearchPage = false }},
 		{"missing search state", func(p *searchResultsKeywordProbe) { p.HasSearchState = false }},
 		{"missing input", func(p *searchResultsKeywordProbe) { p.HasSearchInput = false }},
-		{"input mismatch", func(p *searchResultsKeywordProbe) { p.InputKeyword = "other" }},
+		{"input mismatch", func(p *searchResultsKeywordProbe) { p.InputMatchesState = false }},
 		{"state mismatch", func(p *searchResultsKeywordProbe) { p.StateKeyword = "other" }},
 		{"projection mismatch", func(p *searchResultsKeywordProbe) { p.ProjectedSearchKeyword = "other" }},
 		{"duplicate URL keyword", func(p *searchResultsKeywordProbe) { p.SearchURL += "&keyword=old" }},
@@ -1532,6 +1539,35 @@ func searchIdentityFixture(t *testing.T, keyword, searchRound, searchRoundAlias,
 	return raw
 }
 
+func searchCommittedIdentityFixture(t *testing.T, keyword, roundID, messageID, conversationID string) json.RawMessage {
+	t.Helper()
+	ref := func(value any) any { return map[string]any{"__v_isRef": true, "value": value} }
+	state := map[string]any{
+		"search": ref(map[string]any{
+			"currentSearchRoundId": ref(nil), "searchRoundId": ref(roundID),
+			"currentUserMessageId": ref(nil), "userMessageId": ref(messageID),
+			"feeds": ref([]any{map[string]any{"id": "old", "title": "old result"}}),
+		}),
+		"conversation": ref(map[string]any{"activeConversation": ref(map[string]any{
+			"conversationId": ref(conversationID),
+			"rounds": ref([]any{ref(map[string]any{
+				"roundId": ref(roundID),
+				"userMessage": ref(map[string]any{
+					"msgId": ref(messageID), "roundId": ref(roundID), "conversationId": ref(conversationID), "text": keyword,
+				}),
+				"aiMessage": ref(map[string]any{
+					"roundId": ref(roundID), "conversationId": ref(conversationID), "text": "cached", "isFinished": true,
+				}),
+			})}),
+		})}),
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestSearchResultsBaselineExecutesSharedProductionIdentityProjection(t *testing.T) {
 	client := &searchP0CDPClient{
 		searchStateFixture: searchIdentityFixture(t, "old", "round-old", "round-old", "message-old", "message-old"),
@@ -1569,6 +1605,100 @@ func TestSearchResultsBaselineExecutesSharedProductionIdentityProjection(t *test
 	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "")
 	if err != nil || isVerifiedSearchIdentityBaseline(probe) {
 		t.Fatalf("duplicate URL keyword was accepted: probe=%+v err=%v", probe, err)
+	}
+
+	client.searchFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=old"
+	client.searchFixtureInput = "old"
+	client.searchFixtureUnselected = false
+	client.searchStateFixture = searchCommittedIdentityFixture(t, "old", "round-old", "message-old", "conversation-old")
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "", "old")
+	if err != nil || probe.HasStateKeyword || probe.ProjectedSearchKeyword != "" || !probe.TrustedAIRoute ||
+		!probe.SelectedSearchInput || !probe.InputMatchesExpected || probe.ConversationQuestion != "old" || !isVerifiedCommittedSearchIdentityBaseline(probe, "old") ||
+		!slices.Equal(probe.IdentityAliases, []string{"rround-old", "mmessage-old"}) {
+		t.Fatalf("committed-keyword projection mismatch: probe=%+v err=%v", probe, err)
+	}
+	client.searchFixtureUnselected = true
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "", "old")
+	if err != nil || isVerifiedCommittedSearchIdentityBaseline(probe, "old") {
+		t.Fatalf("unselected input was accepted: probe=%+v err=%v", probe, err)
+	}
+
+	longKeyword := strings.Repeat("x", 120)
+	client.searchFixtureUnselected = false
+	client.searchFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=" + longKeyword
+	client.searchFixtureInput = longKeyword + " different"
+	client.searchStateFixture = searchCommittedIdentityFixture(t, longKeyword, "round-long", "message-long", "conversation-long")
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "", longKeyword)
+	if err != nil || probe.InputKeyword != longKeyword || probe.InputMatchesExpected || isVerifiedCommittedSearchIdentityBaseline(probe, longKeyword) {
+		t.Fatalf("truncated input passed committed-keyword authentication: probe=%+v err=%v", probe, err)
+	}
+
+	client.searchFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=" + longKeyword
+	client.searchFixtureInput = longKeyword + " different"
+	client.searchStateFixture = searchIdentityFixture(t, longKeyword, "round-long", "round-long", "message-long", "message-long")
+	probe, err = probeSearchResultsKeyword(context.Background(), page, nil, "")
+	if err != nil || probe.StateKeyword != longKeyword || probe.InputKeyword != longKeyword || probe.InputMatchesState || isVerifiedSearchIdentityBaseline(probe) {
+		t.Fatalf("truncated input passed state-keyword authentication: probe=%+v err=%v", probe, err)
+	}
+}
+
+func TestVerifiedCommittedSearchBaselineRejectsIncompleteEvidence(t *testing.T) {
+	base := searchResultsKeywordProbe{
+		TrustedSearchPage: true, TrustedAIRoute: true,
+		SearchURL: "https://www.xiaohongshu.com/search_result_ai?keyword=old", URLKeyword: "old", HasURLKeyword: true,
+		HasInitialState: true, HasSearchState: true, HasSearchInput: true, SelectedSearchInput: true, InputKeyword: "old", InputMatchesExpected: true,
+		ConversationQuestion: "old", ConversationRoundID: "round-old", UserRoundID: "round-old", AIRoundID: "round-old",
+		ConversationID: "conversation-old", UserConversationID: "conversation-old", AIConversationID: "conversation-old",
+		IdentityProjectionComplete: true, HasAIHistory: true, IdentityAliases: []string{"rround-old", "mmessage-old"},
+	}
+	if !isVerifiedCommittedSearchIdentityBaseline(base, "old") {
+		t.Fatal("complete committed-keyword baseline was rejected")
+	}
+	if isVerifiedCommittedSearchIdentityBaseline(base, "") {
+		t.Fatal("empty committed keyword was accepted")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*searchResultsKeywordProbe)
+	}{
+		{"ordinary search route", func(p *searchResultsKeywordProbe) {
+			p.TrustedAIRoute = false
+			p.SearchURL = "https://www.xiaohongshu.com/search_result?keyword=old"
+		}},
+		{"duplicate URL keyword", func(p *searchResultsKeywordProbe) { p.SearchURL += "&keyword=old" }},
+		{"unselected input", func(p *searchResultsKeywordProbe) { p.SelectedSearchInput = false }},
+		{"input mismatch", func(p *searchResultsKeywordProbe) { p.InputMatchesExpected = false }},
+		{"URL mismatch", func(p *searchResultsKeywordProbe) { p.URLKeyword = "other" }},
+		{"fake question", func(p *searchResultsKeywordProbe) { p.ConversationQuestion = "other" }},
+		{"explicit state keyword", func(p *searchResultsKeywordProbe) {
+			p.HasStateKeyword = true
+			p.StateKeyword = "other"
+			p.ProjectedSearchKeyword = "other"
+		}},
+		{"projected state keyword", func(p *searchResultsKeywordProbe) { p.ProjectedSearchKeyword = "old" }},
+		{"missing conversation round", func(p *searchResultsKeywordProbe) { p.ConversationRoundID = "" }},
+		{"missing user round", func(p *searchResultsKeywordProbe) { p.UserRoundID = "" }},
+		{"missing AI round", func(p *searchResultsKeywordProbe) { p.AIRoundID = "" }},
+		{"conflicting conversation round", func(p *searchResultsKeywordProbe) { p.ConversationRoundID = "other" }},
+		{"conflicting user round", func(p *searchResultsKeywordProbe) { p.UserRoundID = "other" }},
+		{"conflicting AI round", func(p *searchResultsKeywordProbe) { p.AIRoundID = "other" }},
+		{"missing conversation ID", func(p *searchResultsKeywordProbe) { p.ConversationID = "" }},
+		{"missing user conversation", func(p *searchResultsKeywordProbe) { p.UserConversationID = "" }},
+		{"missing AI conversation", func(p *searchResultsKeywordProbe) { p.AIConversationID = "" }},
+		{"conflicting conversation ID", func(p *searchResultsKeywordProbe) { p.ConversationID = "other" }},
+		{"conflicting user conversation", func(p *searchResultsKeywordProbe) { p.UserConversationID = "other" }},
+		{"conflicting AI conversation", func(p *searchResultsKeywordProbe) { p.AIConversationID = "other" }},
+		{"identity conflict", func(p *searchResultsKeywordProbe) { p.IdentityConflict = true }},
+		{"incomplete projection", func(p *searchResultsKeywordProbe) { p.IdentityProjectionComplete = false }},
+		{"history cannot be excluded", func(p *searchResultsKeywordProbe) { p.IdentityAliases = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := base
+			tc.mutate(&probe)
+			if isVerifiedCommittedSearchIdentityBaseline(probe, "old") {
+				t.Fatal("incomplete committed-keyword baseline was accepted")
+			}
+		})
 	}
 }
 

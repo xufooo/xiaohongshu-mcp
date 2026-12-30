@@ -81,23 +81,23 @@ const aiIdentityProjectionJS = `((state, href, includeHistory) => {
 	const conversation = unwrap(unwrap(state?.conversation)?.activeConversation);
 	collect(conversationIDs, conversation, ["conversationId"]);
 	const rounds = unwrap(conversation?.rounds);
+	const lastRound = Array.isArray(rounds) && rounds.length > 0 ? unwrap(rounds[rounds.length - 1]) : null;
+	const lastUser = unwrap(lastRound?.userMessage);
+	const lastAI = unwrap(lastRound?.aiMessage);
 	let hasConversationHistory = false;
 	if (rounds != null) {
 		if (!Array.isArray(rounds)) complete = false;
 		else if (rounds.length > 0) {
 			hasConversationHistory = true;
-			const round = unwrap(rounds[rounds.length - 1]);
-			const user = unwrap(round?.userMessage);
-			const ai = unwrap(round?.aiMessage);
-			if (!isObject(round) || !isObject(user) || !isObject(ai)) complete = false;
-			collect(roundIDs, round, ["roundId", "id"]);
-			collect(roundIDs, user, ["roundId"]);
-			collect(roundIDs, ai, ["roundId"]);
-			collect(messageIDs, user, ["msgId"]);
-			collect(messageIDs, round, ["userMessageId"]);
+			if (!isObject(lastRound) || !isObject(lastUser) || !isObject(lastAI)) complete = false;
+			collect(roundIDs, lastRound, ["roundId", "id"]);
+			collect(roundIDs, lastUser, ["roundId"]);
+			collect(roundIDs, lastAI, ["roundId"]);
+			collect(messageIDs, lastUser, ["msgId"]);
+			collect(messageIDs, lastRound, ["userMessageId"]);
 			collect(conversationIDs, conversation, ["conversationId"]);
-			collect(conversationIDs, user, ["conversationId"]);
-			collect(conversationIDs, ai, ["conversationId"]);
+			collect(conversationIDs, lastUser, ["conversationId"]);
+			collect(conversationIDs, lastAI, ["conversationId"]);
 		}
 	}
 	const meaningful = (value) => {
@@ -171,6 +171,13 @@ const aiIdentityProjectionJS = `((state, href, includeHistory) => {
 		trusted_search_route: route.trustedSearch,
 		trusted_explore_page: route.trustedExplore,
 		trusted_ai_route: route.trustedAI,
+		conversation_question: typeof unwrap(lastUser?.text) === "string" ? unwrap(lastUser.text) : "",
+		conversation_round_id: asID(lastRound?.roundId) || asID(lastRound?.id),
+		user_round_id: asID(lastUser?.roundId),
+		ai_round_id: asID(lastAI?.roundId),
+		conversation_id: asID(conversation?.conversationId),
+		user_conversation_id: asID(lastUser?.conversationId),
+		ai_conversation_id: asID(lastAI?.conversationId),
 		search_round_id: [...searchRoundIDs][0] || null,
 		user_message_id: [...searchMessageIDs][0] || null,
 		identity_aliases: aliases,
@@ -415,10 +422,10 @@ func searchDeadlineStage(stage string, err error) error {
 }
 
 func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...FilterOption) (SearchPageResult, error) {
-	return s.search(ctx, keyword, false, &searchAIBlock{}, true, filters...)
+	return s.search(ctx, keyword, "", false, &searchAIBlock{}, true, filters...)
 }
 
-func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutStages bool, block *searchAIBlock, allowCleanFirstSearch bool, filters ...FilterOption) (SearchPageResult, error) {
+func (s *SearchAction) search(ctx context.Context, keyword, committedKeyword string, markTimeoutStages bool, block *searchAIBlock, allowCleanFirstSearch bool, filters ...FilterOption) (SearchPageResult, error) {
 	started := time.Now()
 	cleanFirstSearch := allowCleanFirstSearch && block.keyword == "" && !block.disabled && block.identity == "" && len(block.excluded) == 0
 	block.keyword = keyword
@@ -495,12 +502,13 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 
 	searchCounter := &evalTimeoutCounter{}
 	var baseline searchResultsBaseline
-	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, markTimeoutStages, started, &baseline, filters...)
+	page, feeds, err := s.searchFeeds(ctx, searchCounter, keyword, markTimeoutStages, started, &baseline, committedKeyword, filters...)
 	if err != nil {
 		return SearchPageResult{}, err
 	}
+	excludeVerifiedSearchBaseline(block, baseline)
 	verifiedReplacement := !currentSearch && baseline.VerifiedSearchIdentity &&
-		baseline.StateKeyword != "" && baseline.StateKeyword != keyword
+		baseline.VerifiedKeyword != "" && baseline.VerifiedKeyword != keyword
 	oldIdentityVerified := false
 	for _, alias := range baseline.IdentityAliases {
 		if alias == block.identity && alias != "" {
@@ -511,12 +519,6 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 		(verifiedReplacement &&
 			((snapshotTimedOut && canRecoverVerifiedSearchBaseline(block, baseline)) ||
 				(block.disabled && oldIdentityVerified && previousAIState != nil && !previousAIState.IdentityConflict))) {
-		if block.excluded == nil {
-			block.excluded = make(map[string]bool, len(baseline.IdentityAliases))
-		}
-		for _, id := range baseline.IdentityAliases {
-			block.excluded[id] = true
-		}
 		block.disabled = false
 		block.identity = ""
 		block.requireIdentity = true
@@ -551,7 +553,7 @@ func (s *SearchAction) search(ctx context.Context, keyword string, markTimeoutSt
 	return result, nil
 }
 
-func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, markTimeoutStages bool, started time.Time, baselineOut *searchResultsBaseline, filters ...FilterOption) (*hrod.Page, []Feed, error) {
+func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCounter, keyword string, markTimeoutStages bool, started time.Time, baselineOut *searchResultsBaseline, committedKeyword string, filters ...FilterOption) (*hrod.Page, []Feed, error) {
 	// Validate before navigation. The tracked integration has no applied-filter
 	// or response-completion contract. Do not click or certify a filtered batch.
 	if err := validateSearchFilterRequest(filters); err != nil {
@@ -571,7 +573,7 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 		return nil, nil, err
 	}
 	if !matchesSearchURL(info.URL, keyword) {
-		if err := s.searchByUI(ctx, page, counter, keyword, info.URL, markTimeoutStages, baselineOut); err != nil {
+		if err := s.searchByUI(ctx, page, counter, keyword, info.URL, markTimeoutStages, baselineOut, committedKeyword); err != nil {
 			return nil, nil, err
 		}
 		humanize.Delay(ctx, humanize.AfterNavigate)
@@ -592,14 +594,14 @@ func (s *SearchAction) searchFeeds(ctx context.Context, counter *evalTimeoutCoun
 // SearchFeedsOnly 仅返回笔记列表（不附带 AI 回复），供无需 AI 的搜索路径使用。
 func (s *SearchAction) SearchFeedsOnly(ctx context.Context, keyword string, filters ...FilterOption) ([]Feed, error) {
 	counter := &evalTimeoutCounter{}
-	_, feeds, err := s.searchFeeds(ctx, counter, keyword, false, time.Now(), nil, filters...)
+	_, feeds, err := s.searchFeeds(ctx, counter, keyword, false, time.Now(), nil, "", filters...)
 	if err != nil {
 		return nil, err
 	}
 	return feeds, nil
 }
 
-func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword, pageURL string, markTimeoutStages bool, baselineOut *searchResultsBaseline) error {
+func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword, pageURL string, markTimeoutStages bool, baselineOut *searchResultsBaseline, committedKeyword string) error {
 	if err := ctx.Err(); err != nil {
 		if markTimeoutStages {
 			return searchDeadlineStage("search.ui_entry", err)
@@ -643,7 +645,7 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 		}
 	}
 	stage.enter("")
-	baseline, err := captureSearchResultsBaseline(ctx, page, counter)
+	baseline, err := captureSearchResultsBaseline(ctx, page, counter, committedKeyword)
 	if err != nil {
 		return fmt.Errorf("捕获搜索结果基线失败: %w", err)
 	}
@@ -704,6 +706,7 @@ type searchResultsBaseline struct {
 	StateSignature          string
 	DOMSignature            string
 	StateKeyword            string
+	VerifiedKeyword         string
 	CleanFirstSearch        bool
 	VerifiedSearchIdentity bool
 	IdentityAliases         []string
@@ -724,12 +727,48 @@ func canRecoverVerifiedSearchBaseline(block *searchAIBlock, baseline searchResul
 	return block != nil && block.disabled && block.identity == "" && baseline.VerifiedSearchIdentity
 }
 
+func excludeVerifiedSearchBaseline(block *searchAIBlock, baseline searchResultsBaseline) {
+	if block == nil || !baseline.VerifiedSearchIdentity {
+		return
+	}
+	if block.excluded == nil {
+		block.excluded = make(map[string]bool, len(baseline.IdentityAliases))
+	}
+	for _, id := range baseline.IdentityAliases {
+		if id != "" {
+			block.excluded[id] = true
+		}
+	}
+}
+
 func isVerifiedSearchIdentityBaseline(probe searchResultsKeywordProbe) bool {
 	return probe.TrustedSearchPage && probe.HasInitialState && probe.HasSearchState && probe.HasSearchInput &&
 		probe.HasStateKeyword && probe.ProjectedSearchKeyword == probe.StateKeyword &&
-		probe.StateKeyword == probe.URLKeyword && probe.StateKeyword == probe.InputKeyword &&
+		probe.StateKeyword == probe.URLKeyword && probe.InputMatchesState &&
 		matchesSearchCursorURL(probe.SearchURL, probe.StateKeyword) && probe.IdentityProjectionComplete &&
 		!probe.IdentityConflict && (!probe.HasAIHistory || len(probe.IdentityAliases) > 0)
+}
+
+func isVerifiedCommittedSearchIdentityBaseline(probe searchResultsKeywordProbe, committedKeyword string) bool {
+	return committedKeyword != "" && !probe.HasStateKeyword && probe.ProjectedSearchKeyword == "" &&
+		probe.TrustedSearchPage && probe.TrustedAIRoute && probe.HasInitialState && probe.HasSearchState &&
+		probe.HasSearchInput && probe.SelectedSearchInput && probe.HasURLKeyword &&
+		probe.URLKeyword == committedKeyword && probe.InputMatchesExpected &&
+		probe.ConversationQuestion == committedKeyword && matchesSearchCursorURL(probe.SearchURL, committedKeyword) &&
+		probe.ConversationRoundID != "" && probe.ConversationRoundID == probe.UserRoundID &&
+		probe.ConversationRoundID == probe.AIRoundID && probe.ConversationID != "" &&
+		probe.ConversationID == probe.UserConversationID && probe.ConversationID == probe.AIConversationID &&
+		probe.IdentityProjectionComplete && !probe.IdentityConflict && probe.HasAIHistory && len(probe.IdentityAliases) > 0
+}
+
+func verifiedSearchBaselineKeyword(probe searchResultsKeywordProbe, committedKeyword string) string {
+	if isVerifiedSearchIdentityBaseline(probe) {
+		return probe.StateKeyword
+	}
+	if isVerifiedCommittedSearchIdentityBaseline(probe, committedKeyword) {
+		return committedKeyword
+	}
+	return ""
 }
 
 func waitForSearchInputState(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, selector, expectedValue string, requireEmpty, checkValue, returnOnFocusedNonEmpty bool) (searchInputState, error) {
@@ -841,7 +880,7 @@ func ensureSearchInputCleared(ctx context.Context, page *hrod.Page, counter *eva
 	return state, fmt.Errorf("搜索框清空未生效: selector=%q", selector)
 }
 
-func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter) (searchResultsBaseline, error) {
+func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, committedKeyword string) (searchResultsBaseline, error) {
 	timing := searchTiming(ctx)
 	start := timing.start()
 	defer timing.elapsed("baseline_ms", start)
@@ -852,7 +891,7 @@ func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter 
 		Page:    page,
 		Ceiling: func() time.Duration { ceiling, _ := waitCeilingForKind("search_results"); return ceiling }(),
 		Probe: func() (string, bool, error) {
-			probe, err := probeSearchResultsKeyword(ctx, page, counter, "")
+			probe, err := probeSearchResultsKeyword(ctx, page, counter, "", committedKeyword)
 			if err != nil {
 				lastErr = err
 				if isEvalTimeout(err) && !IsFatalRendererError(err) {
@@ -861,12 +900,14 @@ func captureSearchResultsBaseline(ctx context.Context, page *hrod.Page, counter 
 				return "", false, fatalWait(err)
 			}
 			lastErr = nil
+			verifiedKeyword := verifiedSearchBaselineKeyword(probe, committedKeyword)
 			baseline = searchResultsBaseline{
 				StateSignature:          probe.StateSignature,
 				DOMSignature:            probe.DOMSignature,
 				StateKeyword:            probe.StateKeyword,
+				VerifiedKeyword:         verifiedKeyword,
 				CleanFirstSearch:        isCleanFirstSearchBaseline(probe),
-				VerifiedSearchIdentity: isVerifiedSearchIdentityBaseline(probe),
+				VerifiedSearchIdentity: verifiedKeyword != "",
 				IdentityAliases:         append([]string(nil), probe.IdentityAliases...),
 			}
 			return probe.StateSignature + "|" + probe.DOMSignature, true, nil
@@ -933,9 +974,20 @@ type searchResultsKeywordProbe struct {
 	URLKeywordMatched          bool     `json:"url_keyword_matched"`
 	InputKeyword               string   `json:"input_keyword"`
 	InputMatched               bool     `json:"input_matched"`
+	InputMatchesExpected       bool     `json:"input_matches_expected"`
+	InputMatchesState          bool     `json:"input_matches_state"`
+	SelectedSearchInput        bool     `json:"selected_search_input"`
 	OnSearchPage               bool     `json:"on_search_page"`
 	TrustedExplorePage         bool     `json:"trusted_explore_page"`
 	TrustedSearchPage          bool     `json:"trusted_search_route"`
+	TrustedAIRoute             bool     `json:"trusted_ai_route"`
+	ConversationQuestion       string   `json:"conversation_question"`
+	ConversationRoundID        string   `json:"conversation_round_id"`
+	UserRoundID                string   `json:"user_round_id"`
+	AIRoundID                  string   `json:"ai_round_id"`
+	ConversationID             string   `json:"conversation_id"`
+	UserConversationID         string   `json:"user_conversation_id"`
+	AIConversationID           string   `json:"ai_conversation_id"`
 	SearchURL                  string   `json:"search_url"`
 	ProjectedSearchKeyword     string   `json:"projected_search_keyword"`
 	HasInitialState            bool     `json:"has_initial_state"`
@@ -951,8 +1003,12 @@ type searchResultsKeywordProbe struct {
 	DOMSignature                string   `json:"dom_signature"`
 }
 
-func probeSearchResultsKeyword(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword string) (searchResultsKeywordProbe, error) {
-	obj, err := evalJS(ctx, counter, page, `(keyword, feedCardSelector, searchInputSelector, markedSearchInputSelector) => {`+xhsVisibleJS+`
+func probeSearchResultsKeyword(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, keyword string, expectedInputKeyword ...string) (searchResultsKeywordProbe, error) {
+	expectedInput := ""
+	if len(expectedInputKeyword) > 0 {
+		expectedInput = expectedInputKeyword[0]
+	}
+	obj, err := evalJS(ctx, counter, page, `(keyword, expectedInputKeyword, feedCardSelector, searchInputSelector, markedSearchInputSelector) => {`+xhsVisibleJS+`
 		const identityProjection = `+aiIdentityProjectionJS+`(window.__INITIAL_STATE__, location.href, keyword === "");
 		const unwrap = (value) => {
 			if (value && typeof value === "object") {
@@ -1053,9 +1109,20 @@ func probeSearchResultsKeyword(ctx context.Context, page *hrod.Page, counter *ev
 			url_keyword_matched: urlKeywordText !== "" && urlKeywordText === normalize(keyword),
 			input_keyword: inputKeyword.slice(0, 120),
 			input_matched: inputKeyword !== "" && inputKeyword === normalize(keyword),
+			input_matches_expected: expectedInputKeyword !== "" && inputKeyword === expectedInputKeyword,
+			input_matches_state: stateKeywordText !== "" && inputKeyword === stateKeywordText,
+			selected_search_input: !!markedInput,
 			on_search_page: /\/search/i.test(location.pathname),
 			trusted_explore_page: trustedExplorePage,
 			trusted_search_route: identityProjection.trusted_search_route,
+			trusted_ai_route: identityProjection.trusted_ai_route,
+			conversation_question: identityProjection.conversation_question,
+			conversation_round_id: identityProjection.conversation_round_id,
+			user_round_id: identityProjection.user_round_id,
+			ai_round_id: identityProjection.ai_round_id,
+			conversation_id: identityProjection.conversation_id,
+			user_conversation_id: identityProjection.user_conversation_id,
+			ai_conversation_id: identityProjection.ai_conversation_id,
 			search_url: identityProjection.search_url,
 			projected_search_keyword: identityProjection.search_keyword,
 			has_initial_state: identityProjection.has_initial_state,
@@ -1070,7 +1137,7 @@ func probeSearchResultsKeyword(ctx context.Context, page *hrod.Page, counter *ev
 			state_signature: stateSignature(feeds).slice(0, 500),
 			dom_signature: domSig.slice(0, 500),
 		});
-	}`, keyword, SelectorFeedCard, SelectorSearchInput, SelectorSelectedSearchInput)
+	}`, keyword, expectedInput, SelectorFeedCard, SelectorSearchInput, SelectorSelectedSearchInput)
 	if err != nil {
 		return searchResultsKeywordProbe{}, err
 	}

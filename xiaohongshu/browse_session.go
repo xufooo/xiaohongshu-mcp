@@ -1100,6 +1100,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 	page := s.page
 	block := s.aiBlock
 	block.excluded = maps.Clone(block.excluded)
+	committedSearchKeyword := s.searchKeyword
 	firstSearch := !s.hasSearched && s.searchKeyword == ""
 	block.disabled = block.disabled || (block.identity != "" && keyword != s.searchKeyword)
 	s.mu.Unlock()
@@ -1136,7 +1137,7 @@ func (s *BrowseSession) searchBatch(ctx context.Context, keyword string, filters
 		action := NewSearchAction(page.Context(opCtx))
 		var allFeeds []Feed
 		if includeAI {
-			searchResult, searchErr := action.search(opCtx, keyword, true, &block, firstSearch, filters...)
+			searchResult, searchErr := action.search(opCtx, keyword, committedSearchKeyword, true, &block, firstSearch, filters...)
 			if searchErr != nil {
 				return SearchPageResult{}, nil, false, searchErr
 			}
