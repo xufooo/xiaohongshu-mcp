@@ -23,14 +23,14 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
-const aiProbeNodeRunner = `const {expr,state,href,input,selected} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const aiProbeNodeRunner = `const {expr,state,href,input,selected,hidden} = JSON.parse(require("fs").readFileSync(0,"utf8"))
 const searchInput = {isConnected:true,value:input,innerText:input,textContent:input,select:()=>{}}
 const value = require("vm").runInNewContext(expr, {
   URL, location:{href},
   window:{__INITIAL_STATE__:state},
   document:{activeElement:searchInput,querySelectorAll:()=>[],querySelector:(selector)=>{
     const text = String(selector)
-    if (text.includes('data-xhs-mcp-search-input="selected"')) return selected?searchInput:null
+    if (text.includes('data-xhs-mcp-search-input="selected"')) return selected && !(hidden && text.includes(':not([aria-hidden="true"])'))?searchInput:null
     return text.toLowerCase().includes("search")?searchInput:null
   },execCommand:()=>true}
 })
@@ -62,6 +62,9 @@ type searchP0CDPClient struct {
 	aiProbeHook          func(context.Context, int) ([]byte, error)
 	aiStateFixture       json.RawMessage
 	aiFixtureHref        string
+	aiFixtureInput       string
+	aiFixtureUnselected  bool
+	aiFixtureHidden      bool
 	searchStateFixture   json.RawMessage
 	searchResultFixture  json.RawMessage
 	searchFixtureHref    string
@@ -157,10 +160,13 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 					href = "https://www.xiaohongshu.com/search_result_ai?keyword=same"
 				}
 				input, err := json.Marshal(struct {
-					Expr  string          `json:"expr"`
-					State json.RawMessage `json:"state"`
-					Href  string          `json:"href"`
-				}{request.Expression, c.aiStateFixture, href})
+					Expr     string          `json:"expr"`
+					State    json.RawMessage `json:"state"`
+					Href     string          `json:"href"`
+					Input    string          `json:"input"`
+					Selected bool            `json:"selected"`
+					Hidden   bool            `json:"hidden"`
+				}{request.Expression, c.aiStateFixture, href, c.aiFixtureInput, !c.aiFixtureUnselected, c.aiFixtureHidden})
 				if err != nil {
 					return nil, err
 				}
@@ -613,6 +619,33 @@ func aiProbeFallbackResult(keyword, roundID, conversationID, text string) ([]byt
 		"conversation_complete":     true,
 		"conversation_finished":     true,
 		"conversation_timeout":      false,
+	}
+	value, err := json.Marshal(p)
+	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
+}
+
+func aiProbeMissingStateResult(keyword, roundID, messageID, conversationID, text string, aliases ...string) ([]byte, error) {
+	if len(aliases) == 0 {
+		aliases = []string{"r" + roundID, "m" + messageID}
+	}
+	p := map[string]any{
+		"search_round_id": nil, "user_message_id": nil,
+		"search_keyword": "", "has_state_keyword": false,
+		"search_url": "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword),
+		"url_keyword": keyword, "has_url_keyword": true,
+		"trusted_search_route": true, "trusted_ai_route": true,
+		"has_initial_state": true, "has_search_state": true,
+		"has_search_input": true, "selected_search_input": true,
+		"input_keyword": keyword, "input_matches_expected": true,
+		"identity_aliases": aliases, "identity_conflict": false,
+		"identity_projection_complete": true, "has_ai_history": true,
+		"conversation_active": true, "conversation_identity": "r" + roundID,
+		"conversation_question": keyword,
+		"conversation_round_id": roundID, "user_round_id": roundID, "ai_round_id": roundID,
+		"conversation_user_message_id": messageID,
+		"conversation_id": conversationID, "user_conversation_id": conversationID, "ai_conversation_id": conversationID,
+		"conversation_text": text, "conversation_complete": true, "conversation_finished": true,
+		"conversation_timeout": false,
 	}
 	value, err := json.Marshal(p)
 	return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, value)), err
@@ -1159,7 +1192,7 @@ func TestAIProbeExecutesProductionJSFixture(t *testing.T) {
 		len(elements) != 76 || len(parts) != 52 || len(wantMarkdown) != 911 || reply == nil || pending || reply.Content != wantMarkdown {
 		t.Fatalf("production JS fixture mismatch: probe=%+v reply=%+v pending=%t err=%v", probe, reply, pending, err)
 	}
-	preSearch, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1)
+	preSearch, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1, "")
 	if err != nil || !preSearch.ConversationActive || preSearch.ConversationText != "" || preSearch.AgentMarkdownText != "" {
 		t.Fatalf("pre-search fixture read body: probe=%+v err=%v", preSearch, err)
 	}
@@ -1257,11 +1290,108 @@ func TestAIProbeExecutesProductionJSFixture(t *testing.T) {
 	}
 }
 
+func TestAIProbeVerifiesDoubleNullWithMissingStateKeyword(t *testing.T) {
+	keyword := strings.Repeat("露", 130)
+	href := "https://www.xiaohongshu.com/search_result_ai?keyword=" + url.QueryEscape(keyword)
+	makeState := func() map[string]any {
+		return map[string]any{
+			"search": map[string]any{"currentSearchRoundId": nil, "currentUserMessageId": nil},
+			"conversation": map[string]any{"activeConversation": map[string]any{
+				"conversationId": "conversation-new",
+				"rounds": []any{map[string]any{
+					"roundId": "round-new",
+					"userMessage": map[string]any{"msgId": "message-new", "roundId": "round-new", "conversationId": "conversation-new", "text": keyword},
+					"aiMessage": map[string]any{"roundId": "round-new", "conversationId": "conversation-new", "text": "verified answer", "isFinished": true},
+					"isComplete": true,
+				}},
+			}},
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		href       string
+		input      string
+		unselected bool
+		hidden     bool
+		mutate     func(map[string]any)
+		want       bool
+	}{
+		{name: "verified replacement", href: href, input: keyword, want: true},
+		{name: "contradictory state keyword", href: href, input: keyword, mutate: func(state map[string]any) {
+			state["search"].(map[string]any)["searchKeyword"] = "other"
+		}},
+		{name: "explicit null state keyword", href: href, input: keyword, mutate: func(state map[string]any) {
+			state["search"].(map[string]any)["searchKeyword"] = nil
+		}},
+		{name: "URL mismatch", href: "https://www.xiaohongshu.com/search_result_ai?keyword=other", input: keyword},
+		{name: "unselected input", href: href, input: keyword, unselected: true},
+		{name: "hidden old input", href: href, input: keyword, hidden: true},
+		{name: "long input mismatch", href: href, input: keyword + "different"},
+		{name: "missing explicit null", href: href, input: keyword, mutate: func(state map[string]any) {
+			delete(state["search"].(map[string]any), "currentSearchRoundId")
+		}},
+		{name: "round contradiction", href: href, input: keyword, mutate: func(state map[string]any) {
+			round := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+			round["aiMessage"].(map[string]any)["roundId"] = "other-round"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := makeState()
+			if tc.mutate != nil {
+				tc.mutate(state)
+			}
+			fixture, err := json.Marshal(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &searchP0CDPClient{
+				aiStateFixture: fixture, aiFixtureHref: tc.href,
+				aiFixtureInput: tc.input, aiFixtureUnselected: tc.unselected, aiFixtureHidden: tc.hidden,
+			}
+			rawPage, _ := newSearchP0Element(t, client)
+			page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+			block := &searchAIBlock{keyword: keyword}
+			probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+			reply, _ := normalizeAIResponse(probe)
+			if err != nil || probe.IdentityConflict == tc.want || (tc.want && (probe.verifiedIdentity(keyword) != "rround-new" || reply == nil || reply.Content != "verified answer")) ||
+				(!tc.want && (reply != nil || block.identity != "")) {
+				t.Fatalf("double-null identity proof mismatch: probe=%+v block=%+v reply=%+v err=%v", probe, block, reply, err)
+			}
+		})
+	}
+}
+
+func TestAIProbeEmptyCommittedKeywordUsesStateKeyword(t *testing.T) {
+	probe := aiStateProbe{
+		SearchRoundID: json.RawMessage("null"), UserMessageID: json.RawMessage("null"),
+		TrustedAIRoute: true, SearchURL: "https://www.xiaohongshu.com/search_result_ai?keyword=old",
+		HasInitialState: true, HasSearchState: true, HasSearchInput: true, SelectedSearchInput: true,
+		HasStateKeyword: true, SearchKeyword: "old", HasURLKeyword: true, URLKeyword: "old",
+		InputKeyword: "old", InputMatchesExpected: true,
+		ConversationQuestion: "old", ConversationRoundID: "round-old", UserRoundID: "round-old", AIRoundID: "round-old",
+		ConversationID: "conversation-old", UserConversationID: "conversation-old", AIConversationID: "conversation-old",
+		IdentityProjectionComplete: true, HasAIHistory: true, IdentityAliases: []string{"rround-old", "mmessage-old"},
+	}
+	snapshotKeyword := ""
+	if snapshotKeyword == "" {
+		snapshotKeyword = probe.SearchKeyword
+	}
+	if id := probe.verifiedIdentity(snapshotKeyword); id != "rround-old" {
+		t.Fatalf("empty committed keyword rejected complete state identity: %q", id)
+	}
+
+	probe.HasStateKeyword = false
+	probe.SearchKeyword = ""
+	if id := probe.verifiedIdentity(""); id != "" {
+		t.Fatalf("missing state keyword accepted without committed keyword: %q", id)
+	}
+}
+
 func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
 	client := &searchP0CDPClient{}
 	rawPage, _ := newSearchP0Element(t, client)
 	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
-	if _, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1); err != nil {
+	if _, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1, ""); err != nil {
 		t.Fatalf("预采集探针失败: %v", err)
 	}
 	if client.aiProbes != 1 || len(client.aiProbeExpressions) != 1 {

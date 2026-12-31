@@ -454,7 +454,7 @@ func (s *SearchAction) search(ctx context.Context, keyword, committedKeyword str
 			excluded[block.identity] = true
 		}
 		phase = timing.start()
-		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, nil, "", -1)
+		probe, err := probeAIResponseStateForSearch(ctx, pageBeforeSearch, nil, "", -1, committedKeyword)
 		timing.elapsed("ai_snapshot_ms", phase)
 		if ctx.Err() != nil && !isFatalWaitError(err) {
 			return SearchPageResult{}, ctx.Err()
@@ -488,7 +488,11 @@ func (s *SearchAction) search(ctx context.Context, keyword, committedKeyword str
 			if mid := strings.TrimSpace(probe.ConversationUserMessageID); mid != "" {
 				excluded["m"+mid] = true
 			}
-			id := probe.identity(probe.SearchKeyword)
+			snapshotKeyword := committedKeyword
+			if snapshotKeyword == "" {
+				snapshotKeyword = probe.SearchKeyword
+			}
+			id := probe.verifiedIdentity(snapshotKeyword)
 			if id != "" {
 				excluded[id] = true
 				block.disabled, block.identity = true, id
@@ -1478,10 +1482,22 @@ type aiStateProbe struct {
 	DomAITextLength           int             `json:"dom_ai_text_length"`
 	DomAIText                 string          `json:"dom_ai_text"`
 	SearchKeyword             string          `json:"search_keyword"`
+	HasStateKeyword           bool            `json:"has_state_keyword"`
 	SearchURL                 string          `json:"search_url"`
+	URLKeyword                string          `json:"url_keyword"`
+	HasURLKeyword             bool            `json:"has_url_keyword"`
+	TrustedSearchRoute        bool            `json:"trusted_search_route"`
 	TrustedAIRoute            bool            `json:"trusted_ai_route"`
+	HasInitialState           bool            `json:"has_initial_state"`
+	HasSearchState            bool            `json:"has_search_state"`
+	HasSearchInput            bool            `json:"has_search_input"`
+	SelectedSearchInput       bool            `json:"selected_search_input"`
+	InputKeyword              string          `json:"input_keyword"`
+	InputMatchesExpected      bool            `json:"input_matches_expected"`
 	IdentityConflict          bool            `json:"identity_conflict"`
 	IdentityAliases           []string        `json:"identity_aliases"`
+	IdentityProjectionComplete bool           `json:"identity_projection_complete"`
+	HasAIHistory              bool            `json:"has_ai_history"`
 	// 页面真正在用的 AI 会话（实测 search_result_ai）：答案与完成标志都在这里。
 	ConversationActive        bool   `json:"conversation_active"`
 	ConversationIdentity      string `json:"conversation_identity"`
@@ -1520,6 +1536,45 @@ func (p aiStateProbe) identity(expectedKeyword string) string {
 		return ""
 	}
 	return "r" + roundID
+}
+
+func (p aiStateProbe) verifiedIdentity(expectedKeyword string) string {
+	if id := p.identity(expectedKeyword); id != "" {
+		return id
+	}
+	if strings.TrimSpace(string(p.SearchRoundID)) != "null" || strings.TrimSpace(string(p.UserMessageID)) != "null" {
+		return ""
+	}
+	baseline := searchResultsKeywordProbe{
+		TrustedSearchPage:          p.TrustedSearchRoute,
+		TrustedAIRoute:             p.TrustedAIRoute,
+		SearchURL:                  p.SearchURL,
+		HasInitialState:            p.HasInitialState,
+		HasSearchState:             p.HasSearchState,
+		HasSearchInput:             p.HasSearchInput,
+		SelectedSearchInput:        p.SelectedSearchInput,
+		HasStateKeyword:            p.HasStateKeyword,
+		ProjectedSearchKeyword:     p.SearchKeyword,
+		HasURLKeyword:              p.HasURLKeyword,
+		URLKeyword:                 p.URLKeyword,
+		InputKeyword:               p.InputKeyword,
+		InputMatchesExpected:       p.InputMatchesExpected,
+		ConversationQuestion:       p.ConversationQuestion,
+		ConversationRoundID:        p.ConversationRoundID,
+		UserRoundID:                p.UserRoundID,
+		AIRoundID:                  p.AIRoundID,
+		ConversationID:             p.ConversationID,
+		UserConversationID:         p.UserConversationID,
+		AIConversationID:           p.AIConversationID,
+		IdentityProjectionComplete: p.IdentityProjectionComplete,
+		IdentityConflict:           p.IdentityConflict,
+		HasAIHistory:               p.HasAIHistory,
+		IdentityAliases:            p.IdentityAliases,
+	}
+	if !isVerifiedCommittedSearchIdentityBaseline(baseline, expectedKeyword) {
+		return ""
+	}
+	return "r" + strings.TrimSpace(p.ConversationRoundID)
 }
 
 func (p aiStateProbe) matchesSearchRequest(keyword string, strict bool) bool {
@@ -1661,7 +1716,7 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 	if block != nil && block.keyword != "" {
 		expectedKeyword = block.keyword
 	}
-	prevAIIdentity := previousState.identity(previousState.SearchKeyword)
+	prevAIIdentity := previousState.verifiedIdentity(expectedKeyword)
 
 	for {
 		remaining := time.Until(deadline)
@@ -1692,7 +1747,7 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 		if probe.UserMessageID != nil {
 			_ = json.Unmarshal(probe.UserMessageID, &curMsgID)
 		}
-		curAIIdentity := probe.identity(expectedKeyword)
+		curAIIdentity := probe.verifiedIdentity(expectedKeyword)
 		idsChanged := curRoundID != prevRoundID || curMsgID != prevMsgID
 		if prevRoundID == "" && prevMsgID == "" && curRoundID == "" && curMsgID == "" {
 			idsChanged = curAIIdentity != prevAIIdentity
@@ -1727,19 +1782,26 @@ func readAIResponseFromState(ctx context.Context, page *hrod.Page, counter *eval
 }
 
 func probeAIResponseState(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int) (aiStateProbe, error) {
-	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, false)
+	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, false, "")
 }
 
-func probeAIResponseStateForSearch(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int) (aiStateProbe, error) {
-	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, true)
+func probeAIResponseStateForSearch(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int, committedKeyword string) (aiStateProbe, error) {
+	return probeAIResponseStateMode(ctx, page, counter, previousDOMMessageID, previousDOMTextLength, true, committedKeyword)
 }
 
-func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int, preSearch bool) (aiStateProbe, error) {
+func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, previousDOMMessageID string, previousDOMTextLength int, preSearch bool, committedKeyword string) (aiStateProbe, error) {
+	block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock)
+	expectedKeyword := ""
+	if preSearch {
+		expectedKeyword = committedKeyword
+	} else if block != nil {
+		expectedKeyword = block.keyword
+	}
 	evaluate := evalJS
 	if preSearch {
 		evaluate = evalSnapshot
 	}
-	result, err := evaluate(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit, preSearch) => {
+	result, err := evaluate(ctx, counter, page, `(previousDOMMessageID, previousDOMTextLength, textLimit, expectedKeyword, selectedSearchInputSelector, preSearch) => {
 		const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 		const isObject = (value) => value !== null && typeof value === "object";
 
@@ -1826,6 +1888,22 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 		})();
 		const searchKeywordValue = unwrapRef(search?.searchKeyword);
 		const searchKeyword = typeof searchKeywordValue === "string" ? searchKeywordValue : "";
+		const hasSearchKeyword = isObject(search) && hasOwn(search, "searchKeyword");
+		const urlKeyword = (() => {
+			try {
+				const values = new URL(routeInfo.url).searchParams.getAll("keyword");
+				if (values.length === 0) return {has: false, value: ""};
+				let value = values[0];
+				if (value.includes("%")) {
+					try { value = decodeURIComponent(value); } catch (_) {}
+				}
+				return {has: true, value: value.trim()};
+			} catch (_) { return {has: false, value: ""}; }
+		})();
+		const selectedSearchInput = document.querySelector(selectedSearchInputSelector);
+		const inputKeyword = selectedSearchInput
+			? String("value" in selectedSearchInput ? selectedSearchInput.value ?? "" : (selectedSearchInput.innerText || selectedSearchInput.textContent || "")).trim()
+			: "";
 		const limitText = (text) => {
 			let end = Math.min(text.length, textLimit);
 			if (end < text.length) {
@@ -1925,8 +2003,18 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 		})();
 		const identityFields = {
 			search_keyword: searchKeyword,
+			has_state_keyword: hasSearchKeyword,
 			search_url: routeInfo.url,
+			url_keyword: urlKeyword.value,
+			has_url_keyword: urlKeyword.has,
+			trusted_search_route: identityProjection.trusted_search_route,
 			trusted_ai_route: routeInfo.trusted,
+			has_initial_state: identityProjection.has_initial_state,
+			has_search_state: identityProjection.has_search_state,
+			has_search_input: !!selectedSearchInput,
+			selected_search_input: !!selectedSearchInput,
+			input_keyword: inputKeyword,
+			input_matches_expected: expectedKeyword !== "" && inputKeyword === expectedKeyword,
 			conversation_active: conversation.active,
 			conversation_identity: conversation.identity,
 			conversation_question: conversation.question || "",
@@ -1939,6 +2027,8 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			ai_conversation_id: conversation.aiConversationID || "",
 			identity_aliases: identityProjection.identity_aliases,
 			identity_conflict: identityProjection.identity_conflict,
+			identity_projection_complete: identityProjection.identity_projection_complete,
+			has_ai_history: identityProjection.has_ai_history,
 		};
 
 		if (preSearch) {
@@ -1969,7 +2059,7 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			dom_ai_text_length: domAI.textLength,
 			dom_ai_text: domAI.text,
 		});
-	}`, previousDOMMessageID, previousDOMTextLength, aiResponseTextLimit, preSearch)
+	}`, previousDOMMessageID, previousDOMTextLength, aiResponseTextLimit, expectedKeyword, SelectorSelectedSearchInput, preSearch)
 	if err != nil {
 		return aiStateProbe{}, fmt.Errorf("提取搜索页 AI 状态失败: %w", err)
 	}
@@ -1981,15 +2071,14 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 	if err := json.Unmarshal([]byte(result.Value.Str()), &probe); err != nil {
 		return aiStateProbe{}, fmt.Errorf("解析搜索页 AI 状态失败: %w", err)
 	}
-	block, _ := ctx.Value(searchAIKey{}).(*searchAIBlock)
 	if preSearch {
 		return probe, nil
 	}
-	expectedKeyword := probe.SearchKeyword
+	expectedKeyword = probe.SearchKeyword
 	if block != nil {
 		expectedKeyword = block.keyword
 	}
-	id := probe.identity(expectedKeyword)
+	id := probe.verifiedIdentity(expectedKeyword)
 	requestMatches := block == nil || block.keyword == "" || probe.matchesSearchRequest(block.keyword, false)
 	if block != nil {
 		if probe.IdentityConflict {

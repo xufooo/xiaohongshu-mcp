@@ -726,6 +726,58 @@ func TestSearchBatchVerifiedCommittedBaselineRebindsIdentity(t *testing.T) {
 	}
 }
 
+func TestSearchBatchCommittedMissingStateSupportsContinuousKeywordSwitches(t *testing.T) {
+	newState := searchIdentityFixture(t, "new", "round-new", "round-new", "message-new", "message-new")
+	newState = json.RawMessage(strings.Replace(string(newState), `"id":"old"`, `"id":"new"`, 1))
+	nextState := searchIdentityFixture(t, "next", "round-next", "round-next", "message-next", "message-next")
+	nextState = json.RawMessage(strings.Replace(string(nextState), `"id":"old"`, `"id":"next"`, 1))
+	client := &searchP0CDPClient{
+		feedBatch: true, searchRoute: true, searchAIRoute: true, searchKeyword: "old", searchKeywordOnInput: "new",
+		inputProbe: `,"focusedTarget":true`,
+		searchStateFixture: searchCommittedIdentityFixture(t, "old", "round-old", "message-old", "conversation-old"),
+		searchFixtureHref: "https://www.xiaohongshu.com/search_result_ai?keyword=old", searchFixtureInput: "old",
+		searchResultFixture: newState,
+		searchResultHref: "https://www.xiaohongshu.com/search_result_ai?keyword=new", searchResultInput: "new",
+	}
+	session := newFocusedSearchBatchSession(t, client)
+	client.aiProbeHook = func(_ context.Context, n int) ([]byte, error) {
+		switch n {
+		case 1:
+			return aiProbeMissingStateResult("old", "round-old", "message-old", "conversation-old", "cached old")
+		case 2:
+			return aiProbeMissingStateResult("new", "round-new", "message-new", "conversation-new", "new answer")
+		case 3:
+			return aiProbeMissingStateResult("new", "round-new", "message-new", "conversation-new", "cached new")
+		default:
+			return aiProbeMissingStateResult("next", "round-next", "message-next", "conversation-next", "next answer")
+		}
+	}
+	first, _, _, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || len(first.Feeds) != 1 || first.AIChat == nil || first.AIChat.Content != "new answer" ||
+		client.aiProbes != 2 || client.searchBaselineProbes != 2 {
+		t.Fatalf("first replacement failed: result=%+v err=%v probes=%d baseline=%d", first, err, client.aiProbes, client.searchBaselineProbes)
+	}
+
+	client.searchKeywordOnInput = "next"
+	client.searchStateFixture = searchCommittedIdentityFixture(t, "new", "round-new", "message-new", "conversation-new")
+	client.searchFixtureHref = "https://www.xiaohongshu.com/search_result_ai?keyword=new"
+	client.searchFixtureInput = "new"
+	client.searchResultFixture = nextState
+	client.searchResultHref = "https://www.xiaohongshu.com/search_result_ai?keyword=next"
+	client.searchResultInput = "next"
+	client.searchBaselineProbes = 0
+	second, _, _, err := session.SearchBatchWithAI(context.Background(), "next", nil, nil, 1)
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if err != nil || len(second.Feeds) != 1 || second.AIChat == nil || second.AIChat.Content != "next answer" ||
+		client.aiProbes != 4 || client.searchBaselineProbes != 2 || block.disabled || block.identity != "rround-next" ||
+		!block.excluded["rround-old"] || !block.excluded["mmessage-old"] ||
+		!block.excluded["rround-new"] || !block.excluded["mmessage-new"] {
+		t.Fatalf("continuous replacement lost identity isolation: result=%+v err=%v probes=%d baseline=%d block=%+v", second, err, client.aiProbes, client.searchBaselineProbes, block)
+	}
+}
+
 func TestSearchBatchVerifiedCommittedBaselineAllowsDelayedAISummary(t *testing.T) {
 	newState := searchIdentityFixture(t, "new", "round-new", "round-new", "message-new", "message-new")
 	newState = json.RawMessage(strings.Replace(string(newState), `"id":"old"`, `"id":"new"`, 1))
@@ -762,6 +814,51 @@ func TestSearchBatchVerifiedCommittedBaselineAllowsDelayedAISummary(t *testing.T
 	session.mu.Unlock()
 	if block.disabled || block.identity != "rround-new" || !block.excluded["rround-old"] || !block.excluded["mmessage-old"] {
 		t.Fatalf("delayed summary lost the verified identity boundary: %+v", block)
+	}
+}
+
+func TestSearchBatchMissingStateIdentityAllowsDelayedSummaryAndRejectsReplay(t *testing.T) {
+	newState := searchIdentityFixture(t, "new", "round-new", "round-new", "message-new", "message-new")
+	newState = json.RawMessage(strings.Replace(string(newState), `"id":"old"`, `"id":"new"`, 1))
+	client := &searchP0CDPClient{
+		feedBatch: true, searchRoute: true, searchAIRoute: true, searchKeyword: "old", searchKeywordOnInput: "new",
+		inputProbe: `,"focusedTarget":true`,
+		searchStateFixture: searchCommittedIdentityFixture(t, "old", "round-old", "message-old", "conversation-old"),
+		searchFixtureHref: "https://www.xiaohongshu.com/search_result_ai?keyword=old", searchFixtureInput: "old",
+		searchResultFixture: newState,
+		searchResultHref: "https://www.xiaohongshu.com/search_result_ai?keyword=new", searchResultInput: "new",
+	}
+	session := newFocusedSearchBatchSession(t, client)
+	client.aiProbeHook = func(eval context.Context, n int) ([]byte, error) {
+		switch n {
+		case 1:
+			return aiProbeResult("rround-old", "rround-old", "old", true, 3, "old")
+		case 2:
+			return aiProbeMissingStateResult("new", "round-new", "message-new", "conversation-new", "")
+		default:
+			return aiProbeMissingStateResult("new", "round-new", "message-new", "conversation-new", "delayed answer")
+		}
+	}
+	result, _, _, err := session.SearchBatchWithAI(context.Background(), "new", nil, nil, 1)
+	if err != nil || len(result.Feeds) != 1 || result.AIChat != nil {
+		t.Fatalf("search did not preserve the pending summary: result=%+v err=%v", result, err)
+	}
+	summary, err := session.AISummary(context.Background())
+	if err != nil || summary == nil || summary.Keyword != "new" || summary.Content != "delayed answer" {
+		t.Fatalf("missing-state delayed summary was not readable: summary=%+v err=%v", summary, err)
+	}
+	session.mu.Lock()
+	block := session.aiBlock
+	session.mu.Unlock()
+	if block.disabled || block.identity != "rround-new" || !block.excluded["rround-old"] || !block.excluded["mmessage-old"] {
+		t.Fatalf("missing-state summary lost its identity boundary: %+v", block)
+	}
+	client.aiProbeHook = func(context.Context, int) ([]byte, error) {
+		return aiProbeMissingStateResult("new", "round-new", "message-new", "conversation-new", "replayed", "rround-new", "mmessage-new", "rround-old")
+	}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, &block), session.page, nil, "", -1)
+	if err != nil || !probe.IdentityConflict || probe.ConversationText != "" {
+		t.Fatalf("old alias replay escaped missing-state identity binding: probe=%+v err=%v", probe, err)
 	}
 }
 
