@@ -302,6 +302,7 @@ type pendingFilter struct {
 var (
 	errFilterMisdirectedNavigation = errors.New("filter_misdirected_navigation")
 	errSnapshotDeadline            = errors.New("AI snapshot deadline")
+	errSearchInputWaitTimeout      = errors.New("search input wait timeout")
 )
 
 // filterGroups 筛选选项分组定义，按标签组织
@@ -1297,6 +1298,16 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 	defer func() { observeWaitWithProbes("search_input", time.Since(started), probes) }()
 
 	deadline := time.Now().Add(timeout)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	stopPageCancel := context.AfterFunc(page.Rod.GetContext(), cancel)
+	defer func() {
+		stopPageCancel()
+		cancel()
+	}()
+	waitPage := page.Context(waitCtx)
 	var totals map[string]time.Duration
 	fallbacks := 0
 	if timing != nil {
@@ -1317,20 +1328,47 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 	}
 	var last searchInputProbe
 	var lastErr error
+	timeoutError := func() error {
+		if lastErr != nil {
+			return fmt.Errorf("等待搜索框超时(%s): %w; %v; %s", timeout, errSearchInputWaitTimeout, lastErr, formatSearchInputProbe(last))
+		}
+		return fmt.Errorf("等待搜索框超时(%s): %w; %s", timeout, errSearchInputWaitTimeout, formatSearchInputProbe(last))
+	}
+	checkContext := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := page.Err(); err != nil {
+			return err
+		}
+		if err := waitCtx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return timeoutError()
+			}
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return timeoutError()
+		}
+		return nil
+	}
 
 	for time.Now().Before(deadline) {
-		if err := page.Err(); err != nil {
+		if err := checkContext(); err != nil {
 			return nil, err
 		}
 
 		probes++
 		start := timing.start()
-		probe, err := probeSearchInput(ctx, page, counter, searchSelector, SelectorSearchInput)
+		probe, err := probeSearchInput(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput)
 		record("input_js_ms", start)
+		if err != nil && isFatalWaitError(err) {
+			return nil, err
+		}
+		if waitErr := checkContext(); waitErr != nil {
+			return nil, waitErr
+		}
 		if err != nil {
-			if IsFatalRendererError(err) {
-				return nil, err
-			}
 			lastErr = err
 		} else {
 			last = probe
@@ -1340,16 +1378,32 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 					selector = SelectorSelectedSearchInput
 				}
 				start = timing.start()
-				found, input, err := page.Has(selector)
+				found, input, err := waitPage.Has(selector)
 				record("input_has_ms", start)
+				if err != nil && isFatalWaitError(err) {
+					return nil, err
+				}
+				if waitErr := checkContext(); waitErr != nil {
+					return nil, waitErr
+				}
 				if (err != nil || !found) && selector != SelectorSelectedSearchInput {
 					// 稳定 ID 未命中时回退临时标记（SPA 重挂载窗口）。
 					fallbacks++
 					start = timing.start()
-					found, input, err = page.Has(SelectorSelectedSearchInput)
+					found, input, err = waitPage.Has(SelectorSelectedSearchInput)
 					record("input_fallback_ms", start)
+					if err != nil && isFatalWaitError(err) {
+						return nil, err
+					}
+					if waitErr := checkContext(); waitErr != nil {
+						return nil, waitErr
+					}
 				}
 				if err == nil && found {
+					input = input.Context(ctx)
+					if waitErr := checkContext(); waitErr != nil {
+						return nil, waitErr
+					}
 					return input, nil
 				}
 				if err != nil {
@@ -1359,17 +1413,27 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 		}
 
 		start = timing.start()
-		err = page.Sleep(300 * time.Millisecond)
+		sleepFor := min(300*time.Millisecond, time.Until(deadline))
+		if sleepFor <= 0 {
+			return nil, timeoutError()
+		}
+		err = waitPage.Sleep(sleepFor)
 		record("input_sleep_ms", start)
+		if waitErr := checkContext(); waitErr != nil {
+			return nil, waitErr
+		}
 		if err != nil {
 			return nil, err
 		}
 	}
 
+	if err := checkContext(); err != nil {
+		return nil, err
+	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("等待搜索框超时(%s): %w; %s", timeout, lastErr, formatSearchInputProbe(last))
 	}
-	return nil, fmt.Errorf("等待搜索框超时(%s): %s", timeout, formatSearchInputProbe(last))
+	return nil, timeoutError()
 }
 
 func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string) (searchInputProbe, error) {

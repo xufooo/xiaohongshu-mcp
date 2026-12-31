@@ -38,6 +38,10 @@ process.stdout.write(value)`
 
 type searchP0CDPClient struct {
 	inputProbe           string
+	searchInputProbeFound bool
+	inputHasHook          func(context.Context) ([]byte, error)
+	inputHasPending       bool
+	inputHasCalls         int
 	inputEvents          []string
 	probeErr             error
 	eventCh              chan *cdp.Event
@@ -105,6 +109,15 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if c.inputHasPending && c.inputHasHook != nil {
+		c.inputHasPending = false
+		c.inputHasCalls++
+		result, err := c.inputHasHook(ctx)
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			c.inputHasPending = true
+		}
+		return result, err
+	}
 	if c.searchKeywordOnInput != "" && (method == "Input.dispatchKeyEvent" || method == "Input.insertText") {
 		c.searchKeyword = c.searchKeywordOnInput
 		c.searchRoute = true
@@ -152,6 +165,12 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			_ = json.Unmarshal(raw, &request)
 		}
 		switch {
+		case c.searchInputProbeFound && strings.Contains(request.Expression, "const navSearchInput = document.querySelector("):
+			c.inputHasPending = true
+			probe, _ := json.Marshal(searchInputProbe{
+				HasSearchInput: true, SearchInputVisible: true, SelectedSelector: "#search-input",
+			})
+			return []byte(fmt.Sprintf(`{"result":{"type":"string","value":%q}}`, string(probe))), nil
 		case strings.Contains(request.Expression, "const search = unwrapRef(rootState?.search)"):
 			c.aiProbes++
 			c.aiProbeExpressions = append(c.aiProbeExpressions, request.Expression)
@@ -1519,13 +1538,108 @@ func TestFirstSearchInputTiming(t *testing.T) {
 		page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
 		_, err := waitForSearchInput(ctx, page, &evalTimeoutCounter{}, 450*time.Millisecond, SelectorSearchInput, timing)
 		f := timing.fields
-		if err == nil || f["input_probes"] != 2 || f["input_js_ms"] != int64(0) || f["input_sleep_ms"] != int64(600) || f["input_overrun_ms"] != int64(150) {
+		if err == nil || f["input_probes"] != 2 || f["input_js_ms"] != int64(0) || f["input_sleep_ms"] != int64(450) || f["input_overrun_ms"] != int64(0) {
 			t.Fatalf("input wait: %v %v", f, err)
 		}
 		if f["input_has_ms"] != nil || f["input_fallbacks"] != 0 || f["input_fallback_ms"] != nil {
 			t.Fatalf("unexpected handle lookup: %v", f)
 		}
 	})
+}
+
+func TestSearchInputWaitBoundsBlockingHasAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstError error
+		wantCalls  int
+	}{
+		{name: "primary Has", wantCalls: 1},
+		{name: "fallback Has", firstError: errors.New("selector not found"), wantCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{searchInputProbeFound: true}
+			calls := 0
+			client.inputHasHook = func(ctx context.Context) ([]byte, error) {
+				calls++
+				if calls == 1 && tc.firstError != nil {
+					return nil, tc.firstError
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			raw, _ := newSearchP0Element(t, client)
+			page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+			start := time.Now()
+			_, err := waitForSearchInput(context.Background(), page, nil, 40*time.Millisecond, SelectorSearchInput, nil)
+			if !errors.Is(err, errSearchInputWaitTimeout) || errors.Is(err, context.DeadlineExceeded) || calls != tc.wantCalls || client.inputHasCalls != tc.wantCalls || time.Since(start) > time.Second {
+				t.Fatalf("calls=%d CDP calls=%d elapsed=%s err=%v", calls, client.inputHasCalls, time.Since(start), err)
+			}
+		})
+	}
+}
+
+func TestSearchInputWaitCancellationStopsBlockingHas(t *testing.T) {
+	for _, scope := range []string{"parent", "page"} {
+		t.Run(scope, func(t *testing.T) {
+			client := &searchP0CDPClient{searchInputProbeFound: true}
+			started := make(chan struct{})
+			client.inputHasHook = func(ctx context.Context) ([]byte, error) {
+				close(started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			raw, _ := newSearchP0Element(t, client)
+			page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+			waitCtx, cancelWait := context.WithCancel(context.Background())
+			cancel := cancelWait
+			if scope == "page" {
+				pageCtx, cancelPage := context.WithCancel(context.Background())
+				page = page.Context(pageCtx)
+				waitCtx = context.Background()
+				cancel = cancelPage
+			}
+			defer cancelWait()
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, err := waitForSearchInput(waitCtx, page, nil, time.Second, SelectorSearchInput, nil)
+				result <- err
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("Has 未进入阻塞调用")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if err != context.Canceled || client.inputHasCalls != 1 {
+					t.Fatalf("calls=%d err=%v", client.inputHasCalls, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("取消后 Has 未退出")
+			}
+		})
+	}
+}
+
+func TestSearchInputWaitRebindsElementToParentContext(t *testing.T) {
+	client := &searchP0CDPClient{searchInputProbeFound: true}
+	raw, _ := newSearchP0Element(t, client)
+	parentCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(parentCtx)
+	input, err := waitForSearchInput(parentCtx, page, nil, time.Second, SelectorSearchInput, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := input.Rod.GetContext().Err(); err != nil {
+		t.Fatalf("returned element kept the expired local context: %v", err)
+	}
+	cancel()
+	if err := input.Rod.GetContext().Err(); err != context.Canceled {
+		t.Fatalf("returned element did not retain the parent context: %v", err)
+	}
 }
 
 func TestFirstSearchWaitTiming(t *testing.T) {
