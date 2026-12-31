@@ -184,3 +184,22 @@ func TestCreateBrowseSessionNavigationCancellationReturnsGateAndLease(t *testing
 		t.Fatalf("creation returned lease more than once: page=%v err=%v", contender, err)
 	}
 }
+
+func TestStartPageReturnFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	check := func(err error, class string, done bool) {
+		t.Helper()
+		got := startPageReturnFields(ctx, err)
+		if len(got) != 2 || got["return_class"] != class || got["request_done"] != done {
+			t.Fatalf("unexpected return fields %v", got)
+		}
+	}
+	mixed := errors.Join(errors.New("newPage failed"), context.Canceled)
+	check(nil, "none", false)
+	check(context.Canceled, "canceled", false)
+	check(context.DeadlineExceeded, "deadline", false)
+	check(mixed, "other", false)
+	cancel()
+	check(mixed, "other", true)
+}

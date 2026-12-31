@@ -1616,10 +1616,24 @@ func (s *XiaohongshuService) createSessionResultError(ctx context.Context) error
 	return nil
 }
 
+func startPageReturnFields(ctx context.Context, err error) logrus.Fields {
+	class := "other"
+	switch err {
+	case nil:
+		class = "none"
+	case context.Canceled:
+		class = "canceled"
+	case context.DeadlineExceeded:
+		class = "deadline"
+	}
+	return logrus.Fields{"return_class": class, "request_done": ctx.Err() != nil}
+}
+
 func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecreate bool) (result *xiaohongshu.CreateBrowseSessionResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	requestCtx := ctx
 	releaseGate, err := s.acquireCreateSessionGate(ctx, false)
 	if err != nil {
 		return nil, err
@@ -1657,75 +1671,86 @@ func (s *XiaohongshuService) CreateBrowseSession(ctx context.Context, forceRecre
 		}
 	}
 
-	phase := "close_old"
-	var evidence xiaohongshu.StartPageEvidence
+	newPageStart := time.Now()
+	phase, started := "", newPageStart
+	fields := logrus.Fields{}
+	record := func(name string) {
+		now := time.Now()
+		fields[name+"_ms"] = now.Sub(started).Milliseconds()
+		phase, started = name, now
+	}
+	level := logrus.InfoLevel
 	defer func() {
-		if err != nil {
-			logrus.Warnf("start_page new_failed phase=%s %s", phase, evidence)
+		out := startPageReturnFields(requestCtx, err)
+		fields["new_page_ms"] = time.Since(newPageStart).Milliseconds()
+		fields["delivered"] = err == nil && result != nil && result.Session != nil
+		if err == nil {
+			phase = "none"
+		} else {
+			level = logrus.WarnLevel
 		}
+		fields["failure_phase"] = phase
+		logrus.WithFields(fields).WithFields(out).Log(level, "start_page new_page")
 	}()
-	if err := s.browseSessions.CloseAllContext(ctx); err != nil {
-		return nil, fmt.Errorf("清理旧浏览会话失败: %w", err)
+	closeErr := s.browseSessions.CloseAllContext(ctx)
+	record("close_old")
+	if closeErr != nil {
+		return nil, fmt.Errorf("清理旧浏览会话失败: %w", closeErr)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	phase = "page_acquire"
 	page, err := s.acquirePageFor(ctx, "session")
-	targetID := ""
-	if page != nil {
-		targetID = string(page.Rod.TargetID)
-	}
-	logrus.Debugf("start_page phase=page_acquire end target_id=%s err=%v", targetID, err)
+	record("page_acquire")
 	if err != nil {
 		return nil, err
 	}
 
-	phase = "media_setup"
 	restore, filterErr := limitBrowseSessionMedia(ctx, page.Rod.Context(ctx), string(page.Rod.SessionID))
+	record("media_setup")
 	if filterErr != nil && restore != nil {
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
 		return nil, errors.Join(filterErr, releaseErr)
 	}
 	if err := filterErr; err != nil && ctx.Err() == nil {
-		logrus.WithError(err).Warn("browse session media filtering unavailable")
+		fields["media_filter_unavailable"] = true
+		level = logrus.WarnLevel
 	}
 	if err := ctx.Err(); err != nil {
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
 		return nil, errors.Join(err, releaseErr)
 	}
 
-	// The reusable-session path already returned above. Initialize the new target.
-	phase = "ensure_ready"
-	evidence, err = xiaohongshu.InitializeNewStartPage(page.Context(ctx))
+	evidence, err := xiaohongshu.InitializeNewStartPage(page.Context(ctx))
+	record("ensure_ready")
 	if err != nil {
+		fields["evidence"] = evidence.String()
 		releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
 		return nil, errors.Join(fmt.Errorf("等待探索页就绪失败: %w", err), releaseErr)
 	}
 
 	if restore != nil {
-		phase = "media_restore"
-		if err := errors.Join(restore(), ctx.Err()); err != nil {
+		err := errors.Join(restore(), ctx.Err())
+		record("media_restore")
+		if err != nil {
 			releaseErr := s.browserManager.ReleaseContext(context.WithoutCancel(ctx), page)
 			return nil, errors.Join(fmt.Errorf("恢复浏览资源规则失败: %w", err), releaseErr)
 		}
 	}
-	phase = "register"
 	result, err = s.registerReadyBrowseSession(ctx, page, s.browserManager.Release, s.browserManager.UpdateOwner)
-	if err == nil && result != nil && result.Session != nil {
-		logrus.Debugf("start_page phase=created session_id=%s target_id=%s", result.Session.ID, page.Rod.TargetID)
-	}
+	record("register")
 	if err != nil {
 		return result, err
 	}
-	phase = "result_check"
 	if resultErr := s.createSessionResultError(ctx); resultErr != nil {
+		record("result_check")
 		if result != nil && result.Session != nil {
 			resultErr = errors.Join(resultErr, s.browseSessions.CloseContext(ctx, result.Session.ID))
 		}
 		return nil, resultErr
 	}
+	record("result_check")
 	return result, err
 }
 
