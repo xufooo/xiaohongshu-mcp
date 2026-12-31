@@ -627,7 +627,7 @@ func (s *SearchAction) searchByUI(ctx context.Context, page *hrod.Page, counter 
 
 	// 等搜索框出现，不使用WaitLoad因为小红书是SPA。
 	stage.enter("input_wait_ms")
-	input, err := waitForSearchInput(ctx, page, counter, searchInputWaitTimeout, searchSelector, timing)
+	input, err := waitForSearchInputWithProbeBudget(ctx, page, counter, searchInputWaitTimeout, searchSelector, timing, defaultEvalTimeout)
 	if err != nil {
 		return fmt.Errorf("未找到搜索框: %w", err)
 	}
@@ -1293,6 +1293,10 @@ type searchInputProbe struct {
 }
 
 func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, timeout time.Duration, searchSelector string, timing *SearchTiming) (*hrod.Element, error) {
+	return waitForSearchInputWithProbeBudget(ctx, page, counter, timeout, searchSelector, timing, 5*time.Second)
+}
+
+func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, timeout time.Duration, searchSelector string, timing *SearchTiming, probeBudget time.Duration) (*hrod.Element, error) {
 	started := time.Now()
 	probes := 0
 	defer func() { observeWaitWithProbes("search_input", time.Since(started), probes) }()
@@ -1360,7 +1364,7 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 
 		probes++
 		start := timing.start()
-		probe, err := probeSearchInput(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput)
+		probe, err := probeSearchInput(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput, probeBudget)
 		record("input_js_ms", start)
 		if err != nil && isFatalWaitError(err) {
 			return nil, err
@@ -1436,8 +1440,8 @@ func waitForSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeo
 	return nil, timeoutError()
 }
 
-func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string) (searchInputProbe, error) {
-	obj, err := evalJS(ctx, counter, page, `(searchSelector, primarySelector) => {`+xhsVisibleJS+`
+func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string, budget time.Duration) (searchInputProbe, error) {
+	obj, err := evalJSWithTimeout(ctx, counter, page, budget, `(searchSelector, primarySelector) => {`+xhsVisibleJS+`
 		document.querySelectorAll('[data-xhs-mcp-search-input="1"], [data-xhs-mcp-search-input="selected"]').forEach((el) => {
 			el.removeAttribute("data-xhs-mcp-search-input");
 		});

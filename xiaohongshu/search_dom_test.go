@@ -88,7 +88,7 @@ func TestSearchInputProbeSkipsDiagnosticReads(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		probe, err := probeSearchInput(ctx, page, counter, SelectorSearchInput, SelectorSearchInput)
+		probe, err := probeSearchInput(ctx, page, counter, SelectorSearchInput, SelectorSearchInput, defaultEvalTimeout)
 		if err != nil || !probe.HasApp || probe.HasSearchInput != hit || probe.SearchInputVisible != hit || probe.SelectedSelector != want {
 			t.Fatalf("hit=%v probe=%+v err=%v", hit, probe, err)
 		}

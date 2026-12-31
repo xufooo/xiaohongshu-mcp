@@ -39,6 +39,7 @@ process.stdout.write(value)`
 type searchP0CDPClient struct {
 	inputProbe           string
 	searchInputProbeFound bool
+	inputProbeDelay       time.Duration
 	inputHasHook          func(context.Context) ([]byte, error)
 	inputHasPending       bool
 	inputHasCalls         int
@@ -166,6 +167,13 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		}
 		switch {
 		case c.searchInputProbeFound && strings.Contains(request.Expression, "const navSearchInput = document.querySelector("):
+			if c.inputProbeDelay > 0 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(c.inputProbeDelay):
+				}
+			}
 			c.inputHasPending = true
 			probe, _ := json.Marshal(searchInputProbe{
 				HasSearchInput: true, SearchInputVisible: true, SelectedSelector: "#search-input",
@@ -1528,6 +1536,29 @@ func TestFullAIProbeRetainsSummaryPayload(t *testing.T) {
 		if !strings.Contains(expression, field) {
 			t.Fatalf("完整读取探针缺少 %q", field)
 		}
+	}
+}
+
+func TestInitialInputSlowProbe(t *testing.T) {
+	for _, limit := range []time.Duration{3 * time.Second, searchInputWaitTimeout} {
+		synctest.Test(t, func(t *testing.T) {
+			client := &searchP0CDPClient{searchInputProbeFound: true, inputProbeDelay: 8 * time.Second}
+			raw, _ := newSearchP0Element(t, client)
+			ctx, timing, _ := WithFirstSearchTiming(context.Background())
+			page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+			start := time.Now()
+			input, err := waitForSearchInputWithProbeBudget(ctx, page, &evalTimeoutCounter{}, limit, SelectorSearchInput, timing, defaultEvalTimeout)
+			if timing.fields["input_probes"] != 1 || time.Since(start) != min(limit, client.inputProbeDelay) {
+				t.Fatalf("unexpected probe timing: %v", timing.fields)
+			}
+			if limit < client.inputProbeDelay {
+				if err == nil || input != nil {
+					t.Fatal("accepted late input")
+				}
+			} else if err != nil || input == nil || input.Rod.GetContext().Err() != nil {
+				t.Fatalf("slow probe failed: %v", err)
+			}
+		})
 	}
 }
 
