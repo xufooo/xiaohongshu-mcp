@@ -962,6 +962,7 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		stateDesc    string
 		tags         []string
 		prefixText   string
+		tagListJS    string
 		extraText    string
 		hiddenIndex  int
 		commentIndex int
@@ -987,6 +988,12 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		{name: "重复话题", stateDesc: topicDescription([]string{"#重复", "#重复"}), tags: []string{"#重复", "#重复"}, hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "混合正文内容不一致", stateDesc: "另一段正文 #话题[话题]#", tags: []string{"#话题"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "正文和话题缺少边界", stateDesc: "正文#话题[话题]#", tags: []string{"#话题"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1, want: false},
+		{name: "汉字紧接已核对尾话题", stateDesc: "正文#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "紧接但未提供列表", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1},
+		{name: "紧接但列表换序", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", tagListJS: `[{name:"乙"},{name:"甲"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "紧接但稀疏列表", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", tagListJS: `[,{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "英文紧接尾话题", stateDesc: "abc#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "abc", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "前缀伪标记紧接尾话题", stateDesc: "[话题]#正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "[话题]#正文", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "正文纯文本冒充末尾话题", stateDesc: "正文 #话题 #话题[话题]#", tags: []string{"#话题"}, prefixText: "正文 ", extraText: " #话题", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "state话题缺项", stateDesc: topicDescription([]string{"#一个", "#两个"}), tags: []string{"#一个"}, hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "DOM话题多项", stateDesc: topicDescription([]string{"#一个"}), tags: []string{"#一个", "#两个"}, hiddenIndex: -1, commentIndex: -1, want: false},
@@ -1002,6 +1009,10 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			list := tt.tagListJS
+			if list == "" {
+				list = "undefined"
+			}
 			stateJSON, err := json.Marshal(tt.stateDesc)
 			if err != nil {
 				t.Fatalf("编码 state 描述: %v", err)
@@ -1054,6 +1065,7 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 					}
 				}
 				window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.desc = ` + string(stateJSON) + `;
+				window.__INITIAL_STATE__.note.noteDetailMap["feed-1"].note.tagList = ` + list + `;
 			}`
 			if _, err := page.Rod.Eval(mutation); err != nil {
 				t.Fatalf("构造话题 fixture 失败: %v", err)

@@ -169,7 +169,7 @@ const xhsProbeFeedMatchJS = `
 				detailDescMismatch = reason;
 				return rejectDetail("desc");
 			};
-			const topicDescMatches = (root, stateDesc, rootDesc) => {
+			const topicDescMatches = (root, stateDesc, rootDesc, note) => {
 				const marker = "[话题]#";
 				if (!stateDesc.includes(marker)) return rejectDesc("plain_mismatch");
 				const desc = root.querySelector("#detail-desc");
@@ -215,8 +215,23 @@ const xhsProbeFeedMatchJS = `
 				}
 				const markedTopics = topicText.replace(/#[^#\s]+/gu, "$&[话题]#");
 				if (rootDesc === topicText) return markedTopics === stateDesc || rejectDesc("topic_rebuild");
-				if (!rootDesc.endsWith(" " + topicText)) return rejectDesc("topic_boundary");
 				const prefix = rootDesc.slice(0, -topicText.length);
+				if (!rootDesc.endsWith(" " + topicText)) {
+					const prev = links[0].previousSibling;
+					if (tags.length < 2 || topicText !== tags.join(" ") || !rootDesc.endsWith(topicText) ||
+						prev?.nodeType !== 3 || !/\p{Script=Han}$/u.test(prev.data) || !prefix.endsWith(cleanText(prev.data)) ||
+						prefix.includes(marker) || prefix + markedTopics !== stateDesc ||
+						stateDesc.split(marker).join("") !== rootDesc) return rejectDesc("topic_boundary");
+					const list = unwrapActiveValue(note.tagList);
+					if (!Array.isArray(list) || list.length !== tags.length || tags.some((tag, i) => {
+						if (!Object.hasOwn(list, i) || links[i].textContent !== tag) return true;
+						const name = unwrapActiveValue(unwrapActiveValue(list[i])?.name);
+						return typeof name !== "string" || "#" + name !== tag;
+					})) return rejectDesc("topic_boundary");
+					const clone = desc.cloneNode(true);
+					for (const a of clone.querySelectorAll("a.tag")) a.after(marker);
+					return cleanText(clone.textContent) === stateDesc || rejectDesc("topic_boundary");
+				}
 				return prefix + markedTopics === stateDesc || rejectDesc("topic_rebuild");
 			};
 			const detailRootContentMatched = (fid) => {
@@ -248,7 +263,7 @@ const xhsProbeFeedMatchJS = `
 					if (stateDesc) {
 						const rootDesc = rootTextBySelectors(root, ["#detail-desc", ".note-content .desc", ".note-text"]);
 						if (!rootDesc) return rejectDesc("dom_empty");
-						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc))) return false;
+						if (!(rootDesc === stateDesc || rootDesc.startsWith(stateDesc) || topicDescMatches(root, stateDesc, rootDesc, note))) return false;
 					}
 					const stateImages = stateImageUrlsOf(note);
 					if (stateImages.length > 0) {
