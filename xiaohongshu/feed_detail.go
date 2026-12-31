@@ -1141,7 +1141,11 @@ func isConfirmedRendererDead(err error) bool {
 }
 
 func evalJS(ctx context.Context, counter *evalTimeoutCounter, page *hrod.Page, fn string, args ...interface{}) (*proto.RuntimeRemoteObject, error) {
-	evalCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	return evalJSWithTimeout(ctx, counter, page, 5*time.Second, fn, args...)
+}
+
+func evalJSWithTimeout(ctx context.Context, counter *evalTimeoutCounter, page *hrod.Page, timeout time.Duration, fn string, args ...interface{}) (*proto.RuntimeRemoteObject, error) {
+	evalCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	result, err := evalJSDirect(evalCtx, page, fn, args...)
 	if counter != nil {

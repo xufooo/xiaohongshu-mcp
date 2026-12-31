@@ -53,6 +53,7 @@ type searchP0CDPClient struct {
 	searchAIRoute        bool
 	searchKeyword        string
 	collections          int
+	collectionTimeouts   []proto.RuntimeTimeDelta
 	homeCollectionResult string
 	searchResult         string
 	cancelCollection     context.CancelFunc
@@ -235,6 +236,7 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			return []byte(`{"result":{"type":"boolean","value":true}}`), nil
 		case c.feedBatch && strings.Contains(request.Expression, "includeState"):
 			c.collections++
+			c.collectionTimeouts = append(c.collectionTimeouts, request.Timeout)
 			if c.cancelCollection != nil {
 				c.cancelCollection()
 			}
@@ -420,8 +422,9 @@ func TestSearchCollectTiming(t *testing.T) {
 	defer cancel()
 	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
 	var attempts []searchCollectAttempt
-	feeds, err := collectSearchFeedsTimed(ctx, page, nil, &attempts)
-	if err != nil || len(feeds) != 2 || len(attempts) != 1 || client.collections != 1 {
+	feeds, err := collectSearchFeedsFirstBatchTimed(ctx, page, nil, &attempts)
+	if err != nil || len(feeds) != 2 || len(attempts) != 1 || client.collections != 1 || len(client.collectionTimeouts) != 1 ||
+		client.collectionTimeouts[0] < 9_000 || client.collectionTimeouts[0] > 10_000 {
 		t.Fatalf("unexpected collection: calls=%d attempts=%+v err=%v", client.collections, attempts, err)
 	}
 	a := attempts[0]
@@ -430,14 +433,72 @@ func TestSearchCollectTiming(t *testing.T) {
 	}
 
 	client.collections = 0
+	client.collectionTimeouts = nil
 	client.collectionErr = fmt.Errorf("private: %w", context.DeadlineExceeded)
 	attempts = nil
-	_, err = collectSearchFeedsTimed(ctx, page, nil, &attempts)
-	if err != client.collectionErr || !errors.Is(err, context.DeadlineExceeded) || len(attempts) != 2 || attempts[1].Number != 2 || client.collections != 2 {
-		t.Fatalf("unexpected retry: %+v err=%v", attempts, err)
+	counter := &evalTimeoutCounter{}
+	_, err = collectSearchFeedsFirstBatchTimed(ctx, page, counter, &attempts)
+	if err != client.collectionErr || !errors.Is(err, context.DeadlineExceeded) || len(attempts) != 1 || attempts[0].Number != 1 ||
+		client.collections != 1 || counter.timeouts != 1 || len(client.collectionTimeouts) != 1 ||
+		client.collectionTimeouts[0] < 9_000 || client.collectionTimeouts[0] > 10_000 {
+		t.Fatalf("unexpected single timeout: %+v counter=%+v err=%v", attempts, counter, err)
 	}
-	if searchCollectClass(err) != "deadline" || strings.Contains(fmt.Sprintf("%+v", attempts), "private") {
+	if searchCollectClass(err) != "deadline" || attempts[0].Parent != "ok" || strings.Contains(fmt.Sprintf("%+v", attempts), "private") {
 		t.Fatal("expected redacted deadline")
+	}
+}
+
+func TestSearchCollectTimeoutUsesParentBudgetAndContinuationKeepsFiveSeconds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client := &searchP0CDPClient{feedBatch: true, searchRoute: true}
+	raw, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+	if _, err := collectSearchFeedsFirstBatchTimed(ctx, page, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if client.collections != 1 || len(client.collectionTimeouts) != 1 || client.collectionTimeouts[0] <= 0 || client.collectionTimeouts[0] > 2_000 {
+		t.Fatalf("first batch exceeded parent budget: calls=%d timeouts=%v", client.collections, client.collectionTimeouts)
+	}
+
+	continuation := &searchP0CDPClient{feedBatch: true, searchRoute: true}
+	continuationRaw, _ := newSearchP0Element(t, continuation)
+	continuationPage := (&hrod.Page{Rod: continuationRaw, Keyboard: continuationRaw.Keyboard}).Context(context.Background())
+	if _, err := collectSearchFeeds(context.Background(), continuationPage, nil); err != nil {
+		t.Fatal(err)
+	}
+	if continuation.collections != 1 || len(continuation.collectionTimeouts) != 1 ||
+		continuation.collectionTimeouts[0] < 4_900 || continuation.collectionTimeouts[0] > 5_000 {
+		t.Fatalf("continuation timeout changed: calls=%d timeouts=%v", continuation.collections, continuation.collectionTimeouts)
+	}
+	continuation.collections = 0
+	continuation.collectionTimeouts = nil
+	continuation.collectionErr = fmt.Errorf("private: %w", context.DeadlineExceeded)
+	if _, err := collectSearchFeeds(context.Background(), continuationPage, nil); !errors.Is(err, context.DeadlineExceeded) ||
+		continuation.collections != 2 || len(continuation.collectionTimeouts) != 2 ||
+		continuation.collectionTimeouts[0] < 4_900 || continuation.collectionTimeouts[0] > 5_000 ||
+		continuation.collectionTimeouts[1] < 4_900 || continuation.collectionTimeouts[1] > 5_000 {
+		t.Fatalf("continuation retry changed: calls=%d timeouts=%v err=%v", continuation.collections, continuation.collectionTimeouts, err)
+	}
+}
+
+func TestSearchCollectSingleAttemptPreservesEmptyAndParseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, result, class string
+	}{
+		{name: "empty result", result: `{"dom":[],"state":[]}`, class: "no_feeds"},
+		{name: "parse error", result: "not-json", class: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchResult: tc.result}
+			raw, _ := newSearchP0Element(t, client)
+			page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(context.Background())
+			var attempts []searchCollectAttempt
+			feeds, err := collectSearchFeedsFirstBatchTimed(context.Background(), page, nil, &attempts)
+			if err == nil || feeds != nil || searchCollectClass(err) != tc.class || client.collections != 1 || len(attempts) != 1 || attempts[0].Number != 1 {
+				t.Fatalf("calls=%d attempts=%+v feeds=%v err=%v", client.collections, attempts, feeds, err)
+			}
+		})
 	}
 }
 
@@ -459,7 +520,7 @@ func TestSearchCollectStopsOnCancellationOrFatal(t *testing.T) {
 				client.cancelCollection = cancel
 			}
 			var attempts []searchCollectAttempt
-			feeds, err := collectSearchFeedsTimed(ctx, page, nil, &attempts)
+			feeds, err := collectSearchFeedsFirstBatchTimed(ctx, page, nil, &attempts)
 			if !errors.Is(err, tc.want) || feeds != nil || client.collections != 1 || len(attempts) != 1 || attempts[0].Parent != tc.parent || attempts[0].Result != tc.result {
 				t.Fatalf("calls=%d attempts=%+v feeds=%v err=%v", client.collections, attempts, feeds, err)
 			}
@@ -486,12 +547,12 @@ func TestSearchCollectWrappedDeadlineAndLogRedaction(t *testing.T) {
 	if err != failure || !errors.Is(err, context.DeadlineExceeded) || result.Feeds != nil || result.AIChat != nil || next != nil || more {
 		t.Fatalf("unexpected propagation: result=%+v next=%v more=%t err=%v", result, next, more, err)
 	}
-	if client.targetCalls != 2 || client.collections != 2 || client.aiProbes != 0 || len(session.opToken) != 1 {
+	if client.targetCalls != 2 || client.collections != 1 || client.aiProbes != 0 || len(session.opToken) != 1 {
 		t.Fatalf("targets=%d calls=%d probes=%d tokens=%d", client.targetCalls, client.collections, client.aiProbes, len(session.opToken))
 	}
 	assertFocusedSearchResults(t, session, false)
 	logs := output.String()
-	if strings.Count(logs, "search.collect before_ms=") != 1 || strings.Count(logs, "Result:deadline") != 2 || !strings.Contains(logs, "retried=true final=deadline") {
+	if strings.Count(logs, "search.collect before_ms=") != 1 || strings.Count(logs, "Result:deadline") != 1 || !strings.Contains(logs, "retried=false final=deadline") {
 		t.Fatalf("unexpected collection log: %s", logs)
 	}
 	success := &searchP0CDPClient{feedBatch: true, searchRoute: true, searchKeyword: keyword}

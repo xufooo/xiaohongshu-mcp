@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	searchInputWaitTimeout  = 60 * time.Second
-	aiResponseWaitTimeout  = 3 * time.Second
-	aiResponsePollInterval = 500 * time.Millisecond
-	aiResponseTextLimit    = 3_000
+	searchInputWaitTimeout       = 60 * time.Second
+	aiResponseWaitTimeout        = 3 * time.Second
+	aiResponsePollInterval       = 500 * time.Millisecond
+	aiResponseTextLimit          = 3_000
+	searchFirstBatchEvalTimeout  = 10 * time.Second
 )
 
 const aiIdentityProjectionJS = `((state, href, includeHistory) => {
@@ -1441,7 +1442,7 @@ func (s *SearchAction) collectResults(ctx context.Context, page *hrod.Page, coun
 	}
 	beforeMS := time.Since(started).Milliseconds()
 	var attempts []searchCollectAttempt
-	feeds, err := collectSearchFeedsTimed(ctx, page, counter, &attempts)
+	feeds, err := collectSearchFeedsFirstBatchTimed(ctx, page, counter, &attempts)
 	logrus.Infof("search.collect before_ms=%d attempts=%+v retried=%t final=%s", beforeMS, attempts, len(attempts) > 1, searchCollectClass(err))
 	return feeds, err
 }
@@ -1452,6 +1453,15 @@ func collectSearchFeeds(ctx context.Context, page *hrod.Page, counter *evalTimeo
 
 func collectSearchFeedsTimed(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, attempts *[]searchCollectAttempt) ([]Feed, error) {
 	sources, sourceErr := extractSearchFeedSourcesWithRetry(ctx, page, counter, true, attempts)
+	return mergeCollectedSearchFeedSources(sources, sourceErr)
+}
+
+func collectSearchFeedsFirstBatchTimed(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, attempts *[]searchCollectAttempt) ([]Feed, error) {
+	sources, sourceErr := extractSearchFeedSourcesTimed(ctx, page, counter, true, searchFirstBatchEvalTimeout, attempts)
+	return mergeCollectedSearchFeedSources(sources, sourceErr)
+}
+
+func mergeCollectedSearchFeedSources(sources searchFeedSources, sourceErr error) ([]Feed, error) {
 	domFeeds, stateFeeds := sources.DOM, sources.State
 	domErr, stateErr := sourceErr, sourceErr
 	if sourceErr == nil && len(domFeeds) == 0 {
@@ -2498,25 +2508,29 @@ func searchCollectClass(err error) string {
 
 func extractSearchFeedSourcesWithRetry(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, attempts *[]searchCollectAttempt) (searchFeedSources, error) {
 	collect := func() (searchFeedSources, error) {
-		if attempts == nil {
-			return extractSearchFeedSources(ctx, page, counter, includeState, nil)
-		}
-		start := time.Now()
-		a := searchCollectAttempt{Number: len(*attempts) + 1, BudgetMS: -1}
-		if deadline, ok := ctx.Deadline(); ok {
-			a.BudgetMS = max(0, deadline.Sub(start).Milliseconds())
-		}
-		sources, err := extractSearchFeedSources(ctx, page, counter, includeState, &a)
-		a.ElapsedUS = time.Since(start).Microseconds()
-		a.Parent = searchCollectClass(ctx.Err())
-		a.Result = searchCollectClass(err)
-		a.DOM, a.State = len(sources.DOM), len(sources.State)
-		*attempts = append(*attempts, a)
-		return sources, err
+		return extractSearchFeedSourcesTimed(ctx, page, counter, includeState, 5*time.Second, attempts)
 	}
 	sources, err := collect()
 	if err != nil && isEvalTimeout(err) && !IsFatalRendererError(err) && ctx.Err() == nil {
 		sources, err = collect()
 	}
+	return sources, err
+}
+
+func extractSearchFeedSourcesTimed(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, timeout time.Duration, attempts *[]searchCollectAttempt) (searchFeedSources, error) {
+	if attempts == nil {
+		return extractSearchFeedSourcesWithTimeout(ctx, page, counter, includeState, nil, timeout)
+	}
+	start := time.Now()
+	a := searchCollectAttempt{Number: len(*attempts) + 1, BudgetMS: -1}
+	if deadline, ok := ctx.Deadline(); ok {
+		a.BudgetMS = max(0, deadline.Sub(start).Milliseconds())
+	}
+	sources, err := extractSearchFeedSourcesWithTimeout(ctx, page, counter, includeState, &a, timeout)
+	a.ElapsedUS = time.Since(start).Microseconds()
+	a.Parent = searchCollectClass(ctx.Err())
+	a.Result = searchCollectClass(err)
+	a.DOM, a.State = len(sources.DOM), len(sources.State)
+	*attempts = append(*attempts, a)
 	return sources, err
 }

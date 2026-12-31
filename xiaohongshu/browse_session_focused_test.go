@@ -475,7 +475,7 @@ func TestSearchBatchWithAIStageFailuresUseRealCallChain(t *testing.T) {
 	}{
 		{name: "preflight route", targetErrAt: 1, targetErr: context.DeadlineExceeded, stage: "search.preflight_route", targetCalls: 1},
 		{name: "route", targetErrAt: 2, targetErr: context.DeadlineExceeded, stage: "search.route", targetCalls: 2},
-		{name: "collect", collectionErr: context.DeadlineExceeded, stage: "search.collect", targetCalls: 2, collections: 2},
+		{name: "collect", collectionErr: context.DeadlineExceeded, stage: "search.collect", targetCalls: 2, collections: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

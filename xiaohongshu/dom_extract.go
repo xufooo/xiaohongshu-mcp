@@ -313,7 +313,11 @@ type searchFeedSources struct {
 }
 
 func extractSearchFeedSources(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, attempt *searchCollectAttempt) (searchFeedSources, error) {
-	result, err := evalJS(ctx, counter, page, `(selector, includeState) => {
+	return extractSearchFeedSourcesWithTimeout(ctx, page, counter, includeState, attempt, 5*time.Second)
+}
+
+func extractSearchFeedSourcesWithTimeout(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, includeState bool, attempt *searchCollectAttempt, timeout time.Duration) (searchFeedSources, error) {
+	result, err := evalJSWithTimeout(ctx, counter, page, timeout, `(selector, includeState) => {
 		const clean = (value) => (value || "").replace(/\s+/g, " ").trim();
 		const pickText = (root, selectors) => {
 			for (const selector of selectors) {
