@@ -217,9 +217,14 @@ const xhsProbeFeedMatchJS = `
 				if (rootDesc === topicText) return markedTopics === stateDesc || rejectDesc("topic_rebuild");
 				const prefix = rootDesc.slice(0, -topicText.length);
 				if (!rootDesc.endsWith(" " + topicText)) {
-					const prev = links[0].previousSibling;
+					let prev = links[0].previousSibling;
+					while (prev?.nodeType === 3 && prev.data === "") prev = prev.previousSibling;
+					const plainSpan = prev?.nodeName === "SPAN" && !prev.children.length &&
+						typeof prev.checkVisibility === "function" && visibleWithSize(prev, 0) &&
+						!prev.closest(".comments-container, .comments-el, .parent-comment, .comment-item");
+					const before = prev?.nodeType === 3 || plainSpan ? prev.textContent : "";
 					if (tags.length < 2 || topicText !== tags.join(" ") || !rootDesc.endsWith(topicText) ||
-						prev?.nodeType !== 3 || !/\p{Script=Han}$/u.test(prev.data) || !prefix.endsWith(cleanText(prev.data)) ||
+						!/\p{Script=Han}$/u.test(before) || !prefix.endsWith(cleanText(before)) ||
 						prefix.includes(marker) || prefix + markedTopics !== stateDesc ||
 						stateDesc.split(marker).join("") !== rootDesc) return rejectDesc("topic_boundary");
 					const list = unwrapActiveValue(note.tagList);

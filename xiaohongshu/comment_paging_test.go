@@ -963,6 +963,7 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		tags         []string
 		prefixText   string
 		tagListJS    string
+		prefixMode   string
 		extraText    string
 		hiddenIndex  int
 		commentIndex int
@@ -989,6 +990,10 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		{name: "混合正文内容不一致", stateDesc: "另一段正文 #话题[话题]#", tags: []string{"#话题"}, prefixText: "正文 ", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "正文和话题缺少边界", stateDesc: "正文#话题[话题]#", tags: []string{"#话题"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "汉字紧接已核对尾话题", stateDesc: "正文#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "可见正文与尾话题间两个空节点", stateDesc: "正文#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文", prefixMode: "span", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "无可见性接口的透明正文", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "legacyHidden", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "不穿透嵌套正文", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "nested", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "不跨过注释节点", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "comment", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "紧接但未提供列表", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1},
 		{name: "紧接但列表换序", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", tagListJS: `[{name:"乙"},{name:"甲"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "紧接但稀疏列表", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", tagListJS: `[,{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
@@ -1038,7 +1043,19 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 				const tags = ` + string(tagsJSON) + `;
 				const prefix = ` + string(prefixJSON) + `;
 				desc.replaceChildren();
-				if (prefix) desc.appendChild(document.createTextNode(prefix));
+				const mode = ` + strconv.Quote(tt.prefixMode) + `;
+				if (mode) {
+					const span = document.createElement("span");
+					const text = mode === "nested" ? span.appendChild(document.createElement("b")) : span;
+					text.textContent = prefix;
+					if (mode === "legacyHidden") {
+						span.checkVisibility = undefined;
+						span.style.opacity = "0";
+					}
+					desc.append(span);
+					if (mode === "comment") desc.append(document.createComment(""));
+					desc.append(document.createTextNode(""), document.createTextNode(""));
+				} else if (prefix) desc.appendChild(document.createTextNode(prefix));
 				for (let i = 0; i < tags.length; i++) {
 					const link = document.createElement("a");
 					link.className = "tag";
