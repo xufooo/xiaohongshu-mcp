@@ -462,6 +462,9 @@ func (s *SearchAction) search(ctx context.Context, keyword, committedKeyword str
 			return SearchPageResult{}, ctx.Err()
 		}
 		if errors.Unwrap(err) == errSnapshotDeadline {
+			if timing != nil {
+				timing.fields["ai_snapshot_deadlines"] = 1
+			}
 			block.disabled, block.identity = true, ""
 			snapshotTimedOut = true
 		} else if err != nil {
@@ -1313,12 +1316,16 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 	}()
 	waitPage := page.Context(waitCtx)
 	var totals map[string]time.Duration
+	var probeDeadlines, misses, probeErrors int
 	fallbacks := 0
 	if timing != nil {
 		totals = make(map[string]time.Duration, 4)
 		defer func() {
 			timing.fields["input_overrun_ms"] = max(int64(0), time.Since(deadline).Milliseconds())
 			timing.fields["input_probes"] = probes
+			timing.fields["input_probe_deadlines"] = probeDeadlines
+			timing.fields["input_probe_misses"] = misses
+			timing.fields["input_probe_errors"] = probeErrors
 			timing.fields["input_fallbacks"] = fallbacks
 			for key, elapsed := range totals {
 				timing.fields[key] = elapsed.Milliseconds()
@@ -1333,6 +1340,9 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 	var last searchInputProbe
 	var lastErr error
 	timeoutError := func() error {
+		if timing != nil {
+			timing.fields["input_wait_deadlines"] = 1
+		}
 		if lastErr != nil {
 			return fmt.Errorf("等待搜索框超时(%s): %w; %v; %s", timeout, errSearchInputWaitTimeout, lastErr, formatSearchInputProbe(last))
 		}
@@ -1366,6 +1376,21 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 		start := timing.start()
 		probe, err := probeSearchInput(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput, probeBudget)
 		record("input_js_ms", start)
+		if timing != nil {
+			switch {
+			case err == nil:
+				if !probe.HasSearchInput || !probe.SearchInputVisible {
+					misses++
+				}
+			case isFatalWaitError(err):
+				probeErrors++
+			case waitCtx.Err() != nil || page.Err() != nil || !time.Now().Before(deadline):
+			case errors.Is(err, context.DeadlineExceeded):
+				probeDeadlines++
+			default:
+				probeErrors++
+			}
+		}
 		if err != nil && isFatalWaitError(err) {
 			return nil, err
 		}

@@ -40,6 +40,7 @@ type searchP0CDPClient struct {
 	inputProbe           string
 	searchInputProbeFound bool
 	inputProbeDelay       time.Duration
+	inputProbeMiss        bool
 	inputHasHook          func(context.Context) ([]byte, error)
 	inputHasPending       bool
 	inputHasCalls         int
@@ -166,6 +167,8 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 			_ = json.Unmarshal(raw, &request)
 		}
 		switch {
+		case c.inputProbeMiss && strings.Contains(request.Expression, "const navSearchInput = document.querySelector("):
+			return []byte(`{"result":{"type":"string","value":"{}"}}`), nil
 		case c.searchInputProbeFound && strings.Contains(request.Expression, "const navSearchInput = document.querySelector("):
 			if c.inputProbeDelay > 0 {
 				select {
@@ -1562,15 +1565,31 @@ func TestInitialInputSlowProbe(t *testing.T) {
 	}
 }
 
+func TestSearchInputLocalDeadlineTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, _ := newSearchP0Element(t, &searchP0CDPClient{searchInputProbeFound: true, inputProbeDelay: time.Second})
+		ctx, timing, _ := WithFirstSearchTiming(context.Background())
+		page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
+		_, err := waitForSearchInputWithProbeBudget(ctx, page, nil, 450*time.Millisecond, SelectorSearchInput, timing, 100*time.Millisecond)
+		f := timing.fields
+		if err == nil || f["input_probes"] != 2 || f["input_probe_deadlines"] != 1 || f["input_wait_deadlines"] != 1 || f["input_probe_errors"] != 0 {
+			t.Fatalf("unexpected deadlines: %v %v", f, err)
+		}
+	})
+}
+
 func TestFirstSearchInputTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		raw, _ := newSearchP0Element(t, &searchP0CDPClient{})
+		raw, _ := newSearchP0Element(t, &searchP0CDPClient{inputProbeMiss: true})
 		ctx, timing, _ := WithFirstSearchTiming(context.Background())
 		page := (&hrod.Page{Rod: raw, Keyboard: raw.Keyboard}).Context(ctx)
 		_, err := waitForSearchInput(ctx, page, &evalTimeoutCounter{}, 450*time.Millisecond, SelectorSearchInput, timing)
 		f := timing.fields
 		if err == nil || f["input_probes"] != 2 || f["input_js_ms"] != int64(0) || f["input_sleep_ms"] != int64(450) || f["input_overrun_ms"] != int64(0) {
 			t.Fatalf("input wait: %v %v", f, err)
+		}
+		if f["input_probe_misses"] != 2 || f["input_wait_deadlines"] != 1 || f["input_probe_deadlines"] != 0 || f["input_probe_errors"] != 0 {
+			t.Fatalf("unexpected probe outcomes: %v", f)
 		}
 		if f["input_has_ms"] != nil || f["input_fallbacks"] != 0 || f["input_fallback_ms"] != nil {
 			t.Fatalf("unexpected handle lookup: %v", f)
