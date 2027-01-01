@@ -224,7 +224,8 @@ const xhsProbeFeedMatchJS = `
 						!prev.closest(".comments-container, .comments-el, .parent-comment, .comment-item");
 					const before = prev?.nodeType === 3 || plainSpan ? prev.textContent : "";
 					if (tags.length < 2 || topicText !== tags.join(" ") || !rootDesc.endsWith(topicText) ||
-						!/\p{Script=Han}$/u.test(before) || !prefix.endsWith(cleanText(before)) ||
+						!(/\p{Script=Han}$/u.test(before) || (plainSpan && /[，。！？；：、,.!?;:…]$/u.test(before))) ||
+						!prefix.endsWith(cleanText(before)) ||
 						prefix.includes(marker) || prefix + markedTopics !== stateDesc ||
 						stateDesc.split(marker).join("") !== rootDesc) return rejectDesc("topic_boundary");
 					const list = unwrapActiveValue(note.tagList);

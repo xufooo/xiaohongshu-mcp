@@ -957,6 +957,7 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 	}
 	tenTopics := []string{"#话题一", "#话题二", "#话题三", "#话题四", "#话题五", "#话题六", "#话题七", "#话题八", "#话题九", "#话题十"}
 	nineTopics := tenTopics[:9]
+	sixTopics := tenTopics[:6]
 	tests := []struct {
 		name         string
 		stateDesc    string
@@ -991,6 +992,13 @@ func TestExtractCommentsPageTopicDescriptionBinding(t *testing.T) {
 		{name: "正文和话题缺少边界", stateDesc: "正文#话题[话题]#", tags: []string{"#话题"}, prefixText: "正文", hiddenIndex: -1, commentIndex: -1, want: false},
 		{name: "汉字紧接已核对尾话题", stateDesc: "正文#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
 		{name: "可见正文与尾话题间两个空节点", stateDesc: "正文#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文", prefixMode: "span", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "六话题句号span与两个空节点", stateDesc: "正文。" + topicDescription(sixTopics), tags: sixTopics, prefixText: "正文。", prefixMode: "span", tagListJS: `[{name:"话题一"},{name:"话题二"},{name:"话题三"},{name:"话题四"},{name:"话题五"},{name:"话题六"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "闭合符号span不能作为正文边界", stateDesc: "正文》#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文》", prefixMode: "span", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "标点span紧接核对尾话题", stateDesc: "正文，#甲[话题]# #乙[话题]# #丙[话题]#", tags: []string{"#甲", "#乙", "#丙"}, prefixText: "正文，", prefixMode: "span", tagListJS: `[{name:"甲"},{name:"乙"},{name:"丙"}]`, hiddenIndex: -1, commentIndex: -1, want: true},
+		{name: "裸文本标点紧接核对尾话题", stateDesc: "正文！#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文！", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "标点span话题列表换序", stateDesc: "正文。#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文。", prefixMode: "span", tagListJS: `[{name:"乙"},{name:"甲"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "隐藏标点span不能匹配", stateDesc: "正文。#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文。", prefixMode: "legacyHidden", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
+		{name: "井号span不能作为正文边界", stateDesc: "正文##甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文#", prefixMode: "span", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "无可见性接口的透明正文", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "legacyHidden", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "不穿透嵌套正文", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "nested", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
 		{name: "不跨过注释节点", stateDesc: "正文#甲[话题]# #乙[话题]#", tags: []string{"#甲", "#乙"}, prefixText: "正文", prefixMode: "comment", tagListJS: `[{name:"甲"},{name:"乙"}]`, hiddenIndex: -1, commentIndex: -1},
