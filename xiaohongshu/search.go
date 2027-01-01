@@ -2004,8 +2004,30 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			} catch (_) { return {has: false, value: ""}; }
 		})();
 		const selectedSearchInput = document.querySelector(selectedSearchInputSelector);
-		const inputKeyword = selectedSearchInput
-			? String("value" in selectedSearchInput ? selectedSearchInput.value ?? "" : (selectedSearchInput.innerText || selectedSearchInput.textContent || "")).trim()
+		const aiSearchTextarea = (() => {
+			if (selectedSearchInput || !routeInfo.trusted || hasSearchKeyword || expectedKeyword === "") return null;
+			try {
+				if (document.querySelector('[data-xhs-mcp-search-input="selected"]') ||
+					document.querySelector("#search-input") || document.querySelector("#search-input-in-feeds")) return null;
+				const candidates = document.querySelectorAll("#search-input-ai");
+				if (candidates.length !== 1) return null;
+				const candidate = candidates[0];
+				if (candidate.tagName !== "TEXTAREA" || candidate.hidden || candidate.readOnly ||
+					candidate.matches(":disabled") || candidate.closest('[aria-hidden="true"], [hidden], [inert], [aria-disabled="true"]') ||
+					candidate.getAttribute("aria-disabled") === "true") return null;
+				if (String(candidate.value ?? "") !== expectedKeyword) return null;
+				if (typeof candidate.checkVisibility !== "function" ||
+					!candidate.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return null;
+				const rect = candidate.getBoundingClientRect();
+				if (rect.width <= 0 || rect.height <= 0) return null;
+				const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+				if (!hit || (hit !== candidate && !candidate.contains(hit))) return null;
+				return candidate;
+			} catch (_) { return null; }
+		})();
+		const currentSearchInput = selectedSearchInput || aiSearchTextarea;
+		const inputKeyword = currentSearchInput
+			? String("value" in currentSearchInput ? currentSearchInput.value ?? "" : (currentSearchInput.innerText || currentSearchInput.textContent || "")).trim()
 			: "";
 		const limitText = (text) => {
 			let end = Math.min(text.length, textLimit);
@@ -2114,8 +2136,8 @@ func probeAIResponseStateMode(ctx context.Context, page *hrod.Page, counter *eva
 			trusted_ai_route: routeInfo.trusted,
 			has_initial_state: identityProjection.has_initial_state,
 			has_search_state: identityProjection.has_search_state,
-			has_search_input: !!selectedSearchInput,
-			selected_search_input: !!selectedSearchInput,
+			has_search_input: !!currentSearchInput,
+			selected_search_input: !!currentSearchInput,
 			input_keyword: inputKeyword,
 			input_matches_expected: expectedKeyword !== "" && inputKeyword === expectedKeyword,
 			conversation_active: conversation.active,

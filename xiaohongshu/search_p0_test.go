@@ -23,15 +23,31 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
-const aiProbeNodeRunner = `const {expr,state,href,input,selected,hidden} = JSON.parse(require("fs").readFileSync(0,"utf8"))
-const searchInput = {isConnected:true,value:input,innerText:input,textContent:input,select:()=>{}}
+const aiProbeNodeRunner = `const {expr,state,href,input,selected,hidden,textareaInput,textareaCount,textareaHidden,textareaCovered,textareaDisabled,textareaAncestor,textareaNoCheckVisibility,competingSearchInput} = JSON.parse(require("fs").readFileSync(0,"utf8"))
+const searchInput = {isConnected:true,tagName:"INPUT",value:input,innerText:input,textContent:input,select:()=>{}}
+const textarea = {isConnected:true,tagName:"TEXTAREA",value:textareaInput || input,hidden:textareaHidden,readOnly:false,
+  matches:(selector)=>selector === ":disabled" && textareaDisabled,
+  getAttribute:(name)=>name === "aria-hidden" && textareaHidden ? "true" : name === "aria-disabled" && textareaDisabled ? "true" : null,
+  closest:(selector)=>textareaAncestor && selector.includes(textareaAncestor) ? {} : null,
+  ...(textareaNoCheckVisibility ? {} : {checkVisibility:()=>!textareaHidden}),
+  getBoundingClientRect:()=>({left:10,top:20,width:100,height:40}),
+  contains:(target)=>target === textarea}
 const value = require("vm").runInNewContext(expr, {
   URL, location:{href},
-  window:{__INITIAL_STATE__:state},
-  document:{activeElement:searchInput,querySelectorAll:()=>[],querySelector:(selector)=>{
+  window:{__INITIAL_STATE__:state,getComputedStyle:()=>({display:"block",visibility:"visible",opacity:"1"})},
+  document:{activeElement:searchInput,querySelectorAll:(selector)=>{
+      if (selector === "#search-input-ai") return Array.from({length:textareaCount},()=>textarea)
+      return []
+    },
+    elementFromPoint:()=>textareaCovered?{id:"overlay"}:textarea,
+    querySelector:(selector)=>{
     const text = String(selector)
-    if (text.includes('data-xhs-mcp-search-input="selected"')) return selected && !(hidden && text.includes(':not([aria-hidden="true"])'))?searchInput:null
-    return text.toLowerCase().includes("search")?searchInput:null
+    if (text.includes('data-xhs-mcp-search-input="selected"')) {
+      if (text.includes(':not([aria-hidden="true"])')) return selected && !hidden?searchInput:null
+      return selected?searchInput:null
+    }
+    if (competingSearchInput && text === competingSearchInput) return searchInput
+    return null
   },execCommand:()=>true}
 })
 process.stdout.write(value)`
@@ -72,6 +88,14 @@ type searchP0CDPClient struct {
 	aiFixtureInput       string
 	aiFixtureUnselected  bool
 	aiFixtureHidden      bool
+	aiFixtureTextareaInput string
+	aiFixtureTextareaCount    int
+	aiFixtureTextareaHidden   bool
+	aiFixtureTextareaCovered  bool
+	aiFixtureTextareaDisabled bool
+	aiFixtureTextareaAncestor          string
+	aiFixtureTextareaNoCheckVisibility bool
+	aiFixtureCompetingSearchInput      string
 	searchStateFixture   json.RawMessage
 	searchResultFixture  json.RawMessage
 	searchFixtureHref    string
@@ -197,7 +221,24 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 					Input    string          `json:"input"`
 					Selected bool            `json:"selected"`
 					Hidden   bool            `json:"hidden"`
-				}{request.Expression, c.aiStateFixture, href, c.aiFixtureInput, !c.aiFixtureUnselected, c.aiFixtureHidden})
+					TextareaInput string `json:"textareaInput"`
+					TextareaCount    int  `json:"textareaCount"`
+					TextareaHidden              bool   `json:"textareaHidden"`
+					TextareaCovered             bool   `json:"textareaCovered"`
+					TextareaDisabled            bool   `json:"textareaDisabled"`
+					TextareaAncestor             string `json:"textareaAncestor"`
+					TextareaNoCheckVisibility bool `json:"textareaNoCheckVisibility"`
+					CompetingSearchInput         string `json:"competingSearchInput"`
+				}{
+					Expr: request.Expression, State: c.aiStateFixture, Href: href, Input: c.aiFixtureInput,
+					Selected: !c.aiFixtureUnselected, Hidden: c.aiFixtureHidden,
+					TextareaInput: c.aiFixtureTextareaInput,
+					TextareaCount: c.aiFixtureTextareaCount, TextareaHidden: c.aiFixtureTextareaHidden,
+					TextareaCovered: c.aiFixtureTextareaCovered, TextareaDisabled: c.aiFixtureTextareaDisabled,
+					TextareaAncestor: c.aiFixtureTextareaAncestor,
+					TextareaNoCheckVisibility: c.aiFixtureTextareaNoCheckVisibility,
+					CompetingSearchInput: c.aiFixtureCompetingSearchInput,
+				})
 				if err != nil {
 					return nil, err
 				}
@@ -1399,15 +1440,25 @@ func TestAIProbeVerifiesDoubleNullWithMissingStateKeyword(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name       string
-		href       string
-		input      string
-		unselected bool
-		hidden     bool
-		mutate     func(map[string]any)
-		want       bool
+		name             string
+		href             string
+		input            string
+		unselected       bool
+		hidden           bool
+		textareaInput    string
+		textareaCount    int
+		textareaHidden   bool
+		textareaCovered  bool
+		textareaDisabled bool
+		textareaAncestor          string
+		textareaNoCheckVisibility bool
+		competingSearchInput      string
+		markdownOnly     bool
+		mutate           func(map[string]any)
+		want             bool
 	}{
 		{name: "verified replacement", href: href, input: keyword, want: true},
+		{name: "unique unmarked textarea with double-null markdown", href: href, input: keyword, unselected: true, textareaCount: 1, markdownOnly: true, want: true},
 		{name: "contradictory state keyword", href: href, input: keyword, mutate: func(state map[string]any) {
 			state["search"].(map[string]any)["searchKeyword"] = "other"
 		}},
@@ -1415,7 +1466,22 @@ func TestAIProbeVerifiesDoubleNullWithMissingStateKeyword(t *testing.T) {
 			state["search"].(map[string]any)["searchKeyword"] = nil
 		}},
 		{name: "URL mismatch", href: "https://www.xiaohongshu.com/search_result_ai?keyword=other", input: keyword},
-		{name: "unselected input", href: href, input: keyword, unselected: true},
+		{name: "ordinary search route textarea", href: "https://www.xiaohongshu.com/search_result?keyword=" + url.QueryEscape(keyword), input: keyword, unselected: true, textareaCount: 1},
+		{name: "ordinary unselected input", href: href, input: keyword, unselected: true},
+		{name: "selected marker keeps priority", href: href, input: keyword + "wrong", textareaInput: keyword, textareaCount: 1},
+		{name: "hidden selected marker blocks fallback", href: href, input: keyword, hidden: true, textareaInput: keyword, textareaCount: 1},
+		{name: "hidden textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaHidden: true},
+		{name: "ancestor aria-hidden textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaAncestor: `[aria-hidden="true"]`},
+		{name: "ancestor hidden textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaAncestor: "[hidden]"},
+		{name: "ancestor inert textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaAncestor: "[inert]"},
+		{name: "ancestor aria-disabled textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaAncestor: `[aria-disabled="true"]`},
+		{name: "textarea without checkVisibility", href: href, input: keyword, unselected: true, textareaCount: 1, textareaNoCheckVisibility: true},
+		{name: "competing stable search input", href: href, input: keyword, unselected: true, textareaCount: 1, competingSearchInput: "#search-input"},
+		{name: "competing feed search input", href: href, input: keyword, unselected: true, textareaCount: 1, competingSearchInput: "#search-input-in-feeds"},
+		{name: "covered textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaCovered: true},
+		{name: "duplicate textarea ID", href: href, input: keyword, unselected: true, textareaCount: 2},
+		{name: "disabled textarea", href: href, input: keyword, unselected: true, textareaCount: 1, textareaDisabled: true},
+		{name: "wrong textarea keyword", href: href, input: keyword + " ", unselected: true, textareaCount: 1},
 		{name: "hidden old input", href: href, input: keyword, hidden: true},
 		{name: "long input mismatch", href: href, input: keyword + "different"},
 		{name: "missing explicit null", href: href, input: keyword, mutate: func(state map[string]any) {
@@ -1431,6 +1497,14 @@ func TestAIProbeVerifiesDoubleNullWithMissingStateKeyword(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(state)
 			}
+			wantContent := "verified answer"
+			if tc.markdownOnly {
+				wantContent = strings.Repeat("m", 2803)
+				round := state["conversation"].(map[string]any)["activeConversation"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
+				aiMessage := round["aiMessage"].(map[string]any)
+				aiMessage["text"] = ""
+				aiMessage["agentElements"] = []any{map[string]any{"type": "markdown", "elementType": "markdown", "content": wantContent}}
+			}
 			fixture, err := json.Marshal(state)
 			if err != nil {
 				t.Fatal(err)
@@ -1438,17 +1512,40 @@ func TestAIProbeVerifiesDoubleNullWithMissingStateKeyword(t *testing.T) {
 			client := &searchP0CDPClient{
 				aiStateFixture: fixture, aiFixtureHref: tc.href,
 				aiFixtureInput: tc.input, aiFixtureUnselected: tc.unselected, aiFixtureHidden: tc.hidden,
+				aiFixtureTextareaInput: tc.textareaInput,
+				aiFixtureTextareaCount: tc.textareaCount, aiFixtureTextareaHidden: tc.textareaHidden,
+				aiFixtureTextareaCovered: tc.textareaCovered, aiFixtureTextareaDisabled: tc.textareaDisabled,
+				aiFixtureTextareaAncestor: tc.textareaAncestor,
+				aiFixtureTextareaNoCheckVisibility: tc.textareaNoCheckVisibility,
+				aiFixtureCompetingSearchInput: tc.competingSearchInput,
 			}
 			rawPage, _ := newSearchP0Element(t, client)
 			page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
 			block := &searchAIBlock{keyword: keyword}
 			probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
 			reply, _ := normalizeAIResponse(probe)
-			if err != nil || probe.IdentityConflict == tc.want || (tc.want && (probe.verifiedIdentity(keyword) != "rround-new" || reply == nil || reply.Content != "verified answer")) ||
+			if err != nil || probe.IdentityConflict == tc.want || (tc.want && (probe.verifiedIdentity(keyword) != "rround-new" || len(probe.IdentityAliases) != 2 || reply == nil || reply.Content != wantContent)) ||
 				(!tc.want && (reply != nil || block.identity != "")) {
 				t.Fatalf("double-null identity proof mismatch: probe=%+v block=%+v reply=%+v err=%v", probe, block, reply, err)
 			}
 		})
+	}
+
+	state, err := json.Marshal(map[string]any{"search": map[string]any{"currentSearchRoundId": nil, "currentUserMessageId": nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &searchP0CDPClient{
+		aiStateFixture: state, aiFixtureHref: href, aiFixtureInput: keyword,
+		aiFixtureUnselected: true, aiFixtureTextareaCount: 1,
+	}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	block := &searchAIBlock{keyword: keyword}
+	probe, err := probeAIResponseState(context.WithValue(context.Background(), searchAIKey{}, block), page, nil, "", -1)
+	reply, _ := normalizeAIResponse(probe)
+	if err != nil || probe.ConversationActive || reply != nil || block.identity != "" {
+		t.Fatalf("textarea evidence without a conversation produced an answer: probe=%+v reply=%+v block=%+v err=%v", probe, reply, block, err)
 	}
 }
 
@@ -1514,6 +1611,37 @@ func TestPreSearchAIProbeReturnsIdentitySnapshot(t *testing.T) {
 		if strings.Contains(expression[preSearchAt:fullPayloadAt], field) {
 			t.Fatalf("预采集分支不应读取 %q", field)
 		}
+	}
+}
+
+func TestPreSearchAITextareaUsesCommittedKeyword(t *testing.T) {
+	state, err := json.Marshal(map[string]any{
+		"search": map[string]any{"currentSearchRoundId": nil, "currentUserMessageId": nil},
+		"conversation": map[string]any{"activeConversation": map[string]any{
+			"conversationId": "conversation-old",
+			"rounds": []any{map[string]any{
+				"roundId": "round-old",
+				"userMessage": map[string]any{"msgId": "message-old", "roundId": "round-old", "conversationId": "conversation-old", "text": "old"},
+				"aiMessage": map[string]any{"roundId": "round-old", "conversationId": "conversation-old", "text": "cached", "isFinished": true},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &searchP0CDPClient{
+		aiStateFixture: state, aiFixtureHref: "https://www.xiaohongshu.com/search_result_ai?keyword=old",
+		aiFixtureInput: "old", aiFixtureUnselected: true, aiFixtureTextareaCount: 1,
+	}
+	rawPage, _ := newSearchP0Element(t, client)
+	page := (&hrod.Page{Rod: rawPage, Keyboard: rawPage.Keyboard}).Context(context.Background())
+	probe, err := probeAIResponseStateForSearch(context.Background(), page, nil, "", -1, "old")
+	if err != nil || !probe.SelectedSearchInput || !probe.InputMatchesExpected || probe.InputKeyword != "old" {
+		t.Fatalf("pre-search did not use the committed old keyword: probe=%+v err=%v", probe, err)
+	}
+	probe, err = probeAIResponseStateForSearch(context.Background(), page, nil, "", -1, "new")
+	if err != nil || probe.HasSearchInput || probe.SelectedSearchInput || probe.InputKeyword != "" {
+		t.Fatalf("pre-search accepted a new keyword instead of the committed old keyword: probe=%+v err=%v", probe, err)
 	}
 }
 
