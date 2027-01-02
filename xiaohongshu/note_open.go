@@ -707,14 +707,17 @@ func pollOpenTargetIdentity(ctx context.Context, counter *evalTimeoutCounter, pa
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	finishLocalDeadline := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if lastErr == nil {
 			return context.DeadlineExceeded
 		}
-		if !isEvalTimeout(lastErr) && !errors.Is(lastErr, context.DeadlineExceeded) {
+		if IsFatalRendererError(lastErr) || errors.Is(lastErr, context.Canceled) {
 			return lastErr
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if !errors.Is(lastErr, context.DeadlineExceeded) && !errors.Is(lastErr, errCurrentDetailEvalTimeout) {
+			return lastErr
 		}
 		if page == nil {
 			return lastErr

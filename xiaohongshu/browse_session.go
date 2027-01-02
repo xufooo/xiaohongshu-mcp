@@ -1595,7 +1595,8 @@ func recoverOpenedNoteSnapshotAfterLocalTimeout(ctx context.Context, page *hrod.
 }
 
 func confirmOpenTargetAfterLocalTimeout(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string, originalErr error) (bool, error) {
-	if originalErr == nil || IsFatalRendererError(originalErr) || errors.Is(originalErr, ErrDetailIdentityConflict) || !isEvalTimeout(originalErr) {
+	if originalErr == nil || IsFatalRendererError(originalErr) || errors.Is(originalErr, context.Canceled) || errors.Is(originalErr, ErrDetailIdentityConflict) ||
+		(!errors.Is(originalErr, context.DeadlineExceeded) && !errors.Is(originalErr, errCurrentDetailEvalTimeout)) {
 		return false, nil
 	}
 	if ctx == nil {
