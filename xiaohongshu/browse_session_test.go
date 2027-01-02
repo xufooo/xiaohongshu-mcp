@@ -4256,7 +4256,7 @@ func TestRecoverOpenedNoteSnapshotAfterLocalTimeoutRequiresStrictMatch(t *testin
 	synctest.Test(t, func(t *testing.T) {
 		want := &OpenedNoteSnapshot{Note: OpenedNoteContent{NoteID: "feed-1"}}
 		extractCalls := 0
-		got, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(context.Background(), session.page, &evalTimeoutCounter{}, "feed-1", fmt.Errorf("local eval deadline exceeded"), func(context.Context) (*OpenedNoteSnapshot, error) {
+		got, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(context.Background(), session.page, &evalTimeoutCounter{}, "feed-1", fmt.Errorf("local eval: %w", context.DeadlineExceeded), func(context.Context) (*OpenedNoteSnapshot, error) {
 			extractCalls++
 			return want, nil
 		})
@@ -4289,6 +4289,15 @@ func TestRecoverOpenedNoteSnapshotAfterLocalTimeoutRejectsMismatchAndCancellatio
 		return &OpenedNoteSnapshot{}, nil
 	}); err != nil || recovered || extractCalls != 0 || client.runtimeCall != calls {
 		t.Fatalf("non-timeout failure must not trigger recovery: recovered=%t err=%v extracts=%d probes=%d", recovered, err, extractCalls, client.runtimeCall-calls)
+	}
+
+	plainTextProbes := client.runtimeCall
+	plainTextExtractCalls := 0
+	if _, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(context.Background(), session.page, &evalTimeoutCounter{}, "feed-1", fmt.Errorf("local eval deadline exceeded"), func(context.Context) (*OpenedNoteSnapshot, error) {
+		plainTextExtractCalls++
+		return &OpenedNoteSnapshot{}, nil
+	}); err != nil || recovered || plainTextExtractCalls != 0 || client.runtimeCall != plainTextProbes {
+		t.Fatalf("untyped deadline-like text must not trigger recovery: recovered=%t err=%v extracts=%d probes=%d", recovered, err, plainTextExtractCalls, client.runtimeCall-plainTextProbes)
 	}
 
 	canceled, cancel := context.WithCancel(context.Background())
