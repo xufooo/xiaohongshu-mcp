@@ -148,7 +148,7 @@ func (c *searchP0CDPClient) Call(ctx context.Context, _ string, method string, p
 		return c.inputElementHook(ctx)
 	}
 	if strings.Count(requestText, searchInputElementMode) > 1 &&
-		(c.inputProbeHook != nil || c.searchInputProbeFound || c.inputProbeMiss || c.inputProbeDelay > 0) {
+		(len(c.searchStateFixture) > 0 || c.inputProbeHook != nil || c.searchInputProbeFound || c.inputProbeMiss || c.inputProbeDelay > 0) {
 		c.inputProbeCalls++
 		c.inputProbeRequests = append(c.inputProbeRequests, requestText)
 		if c.inputProbeHook != nil {
