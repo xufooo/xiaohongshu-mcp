@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -140,6 +141,81 @@ func TestWaitConditionReturnsFatalWithoutWaitingForPageSignal(t *testing.T) {
 	}})
 	if err != failure || calls != 1 {
 		t.Fatalf("fatal probe continued waiting: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestShouldSkipPageSignalOnlyForLiveHomeSearchDeadline(t *testing.T) {
+	cases := []struct {
+		name     string
+		kind     string
+		pageErr  error
+		probeErr error
+		want     bool
+	}{
+		{name: "live home timeout", kind: "ready:" + string(XHSReadyHomeSearch), probeErr: fmt.Errorf("local eval: %w", context.DeadlineExceeded), want: true},
+		{name: "non-timeout", kind: "ready:" + string(XHSReadyHomeSearch), probeErr: errors.New("late result"), want: false},
+		{name: "deadline text only", kind: "ready:" + string(XHSReadyHomeSearch), probeErr: errors.New("context deadline exceeded"), want: false},
+		{name: "other kind", kind: "ready:detail", probeErr: context.DeadlineExceeded, want: false},
+		{name: "page canceled", kind: "ready:" + string(XHSReadyHomeSearch), pageErr: context.Canceled, probeErr: context.DeadlineExceeded, want: false},
+		{name: "recovered probe", kind: "ready:" + string(XHSReadyHomeSearch), want: false},
+	}
+	for _, test := range cases {
+		if got := shouldSkipPageSignalAfterProbeDeadline(test.kind, test.pageErr, test.probeErr); got != test.want {
+			t.Errorf("%s: skip=%t want=%t", test.name, got, test.want)
+		}
+	}
+}
+
+func TestWaitSkipsOptionalSignalAfterHomeSearchProbeDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &currentPageURLCDPClient{response: runtimeEvaluateStringResponse(t, `{"reason":"max","mutations":0}`)}
+		session := newCurrentPageURLSession(t, client)
+		start := time.Now()
+		probeCalls := 0
+		secondRuntimeCalls := -1
+		secondElapsed := time.Duration(-1)
+		thirdRuntimeCalls := -1
+		err := waitForCondition(waitRound{
+			Kind:    "ready:" + string(XHSReadyHomeSearch),
+			Page:    session.page,
+			Ceiling: time.Minute,
+			Probe: func() (string, bool, error) {
+				probeCalls++
+				switch probeCalls {
+				case 1:
+					return "", false, fmt.Errorf("local eval: %w", context.DeadlineExceeded)
+				case 2:
+					secondRuntimeCalls = client.runtimeCall
+					secondElapsed = time.Since(start)
+					return "", false, nil
+				case 3:
+					thirdRuntimeCalls = client.runtimeCall
+					return "", true, nil
+				default:
+					return "", true, nil
+				}
+			},
+		})
+		wantElapsed := 5*time.Second + homeSearchPollMin
+		if err != nil || probeCalls != 3 {
+			t.Errorf("wait should recover and become ready on probe 3: probes=%d err=%v", probeCalls, err)
+		}
+		if secondRuntimeCalls != 0 || secondElapsed != wantElapsed {
+			t.Errorf("probe 2 must follow a 5.8s backoff without an optional signal: runtime=%d elapsed=%v want=%v", secondRuntimeCalls, secondElapsed, wantElapsed)
+		}
+		if thirdRuntimeCalls != 1 || client.runtimeCall != 1 {
+			t.Errorf("normal page-signal path should resume exactly once after recovery: before probe 3=%d total=%d", thirdRuntimeCalls, client.runtimeCall)
+		}
+	})
+}
+
+func TestPageSignalRetryBackoffPreservesOriginalBudgetAndCapsRemaining(t *testing.T) {
+	want := pageSignalMaxWait + pageSignalEvalSlack + homeSearchPollMin
+	if got := pageSignalRetryBackoff(homeSearchPollMin, time.Minute); got != want || want != 5*time.Second+homeSearchPollMin {
+		t.Fatalf("max signal wait + eval slack + pollMin = %v, want %v", got, 5*time.Second+homeSearchPollMin)
+	}
+	if got := pageSignalRetryBackoff(homeSearchPollMin, 2*time.Second); got != 2*time.Second {
+		t.Fatalf("backoff exceeded remaining budget: %v", got)
 	}
 }
 

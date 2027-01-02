@@ -103,7 +103,10 @@ func waitCeilingForKind(kind string) (time.Duration, bool) {
 // pageSignalDebounce 是「等这一阵变化停下来」的合并窗（debounce）：
 // 变化一来就重新计时，所以它不预测机器速度——窗短了只是多探测一两次，
 // 而探测本身要花时间，天然就限了速（这就是不需要按探测成本放大它的原因）。
-const pageSignalDebounce = 120 * time.Millisecond
+const (
+	pageSignalDebounce = 120 * time.Millisecond
+	pageSignalMaxWait  = 3 * time.Second
+)
 
 // pageSignalWindow 给出「页面变化信号」的 (settle, max)：
 //   - settle：DOM 停下来多久算这一阵结束（固定合并窗，见上）；
@@ -118,8 +121,8 @@ func pageSignalWindow(kind string, fallbackMax time.Duration) (time.Duration, ti
 	if maxWait < 500*time.Millisecond {
 		maxWait = 500 * time.Millisecond
 	}
-	if maxWait > 3*time.Second {
-		maxWait = 3 * time.Second
+	if maxWait > pageSignalMaxWait {
+		maxWait = pageSignalMaxWait
 	}
 	return pageSignalDebounce, maxWait
 }

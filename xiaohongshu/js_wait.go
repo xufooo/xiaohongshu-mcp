@@ -18,6 +18,8 @@ import (
 // 换成"页面变化后再回来看"后：
 //   - 页面在连续加载时，等它安静 settleMs 再看一次（一次探测就能判定就绪）；
 //   - 页面卡住不动时，最多 maxMs 回来看一次（与原来最坏情况相当，不会更差）。
+const pageSignalEvalSlack = 2 * time.Second
+
 const xhsPageSignalJS = `
 		(settleMs, maxMs) => new Promise((resolve) => {
 			let settled = null;
@@ -59,7 +61,7 @@ func waitForPageSignal(ctx context.Context, page *hrod.Page, settle, max time.Du
 	if page == nil {
 		return pageSignal{}, context.Canceled
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, max+2*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, max+pageSignalEvalSlack)
 	defer cancel()
 	obj, err := evalJSDirect(waitCtx, page, xhsPageSignalJS,
 		int(settle.Milliseconds()), int(max.Milliseconds()))

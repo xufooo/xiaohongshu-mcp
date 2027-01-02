@@ -1,6 +1,7 @@
 package xiaohongshu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -83,6 +84,15 @@ func waitForConditionWithClock(round waitRound, now func() time.Time) error {
 	deadline := now().Add(ceiling)
 	var lastErr error
 	pollMin, pollMax := waitPollRange(round.Kind)
+	finish := func() error {
+		if round.OnExhausted != nil {
+			return round.OnExhausted()
+		}
+		if lastErr != nil {
+			return fmt.Errorf("等待达到安全上限，条件未确认(%s, kind=%s): %w", ceiling, round.Kind, lastErr)
+		}
+		return fmt.Errorf("等待达到安全上限，条件未确认(%s, kind=%s): 条件未成立", ceiling, round.Kind)
+	}
 
 	for {
 		if err := round.Page.Err(); err != nil {
@@ -114,15 +124,26 @@ func waitForConditionWithClock(round waitRound, now func() time.Time) error {
 		}
 
 		if !now().Before(deadline) {
-			if round.OnExhausted != nil {
-				return round.OnExhausted()
-			}
-			if lastErr != nil {
-				return fmt.Errorf("等待达到安全上限，条件未确认(%s, kind=%s): %w", ceiling, round.Kind, lastErr)
-			}
-			return fmt.Errorf("等待达到安全上限，条件未确认(%s, kind=%s): 条件未成立", ceiling, round.Kind)
+			return finish()
 		}
 
+		if shouldSkipPageSignalAfterProbeDeadline(round.Kind, round.Page.Err(), err) {
+			backoff := pageSignalRetryBackoff(pollMin, deadline.Sub(now()))
+			if backoff <= 0 {
+				return finish()
+			}
+			if sleepErr := round.Page.Sleep(backoff); sleepErr != nil {
+				return sleepErr
+			}
+			if !now().Before(deadline) {
+				return finish()
+			}
+			continue
+		}
+
+		if pageErr := round.Page.Err(); pageErr != nil {
+			return pageErr
+		}
 		settle, maxWait := pageSignalWindow(round.Kind, pollMax)
 		_, err = waitForPageSignal(round.Page.Rod.GetContext(), round.Page, settle, maxWait)
 		if err != nil {
@@ -140,4 +161,16 @@ func waitForConditionWithClock(round waitRound, now func() time.Time) error {
 			continue
 		}
 	}
+}
+
+func shouldSkipPageSignalAfterProbeDeadline(kind string, pageErr, probeErr error) bool {
+	return kind == "ready:"+string(XHSReadyHomeSearch) && pageErr == nil && errors.Is(probeErr, context.DeadlineExceeded)
+}
+
+func pageSignalRetryBackoff(pollMin, remaining time.Duration) time.Duration {
+	backoff := pageSignalMaxWait + pageSignalEvalSlack + pollMin
+	if backoff > remaining {
+		return remaining
+	}
+	return backoff
 }
