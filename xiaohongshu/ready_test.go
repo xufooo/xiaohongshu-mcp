@@ -85,7 +85,7 @@ func TestXHSReadyScopedProbeUsesProductionJS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("执行风险生产 probe: %v", err)
 	}
-	reads, err := page.Rod.Eval(`() => String(window.readyRiskReads)`)
+	reads, err = page.Rod.Eval(`() => String(window.readyRiskReads)`)
 	if err != nil {
 		t.Fatalf("读取风险文本访问次数: %v", err)
 	}
