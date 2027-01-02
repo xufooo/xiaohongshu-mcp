@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-rod/rod"
 	rodinput "github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
 	"github.com/sirupsen/logrus"
@@ -20,6 +21,8 @@ import (
 
 const (
 	searchInputWaitTimeout       = 60 * time.Second
+	searchInputProbeMode         = "xhs-search-input-probe"
+	searchInputElementMode       = "xhs-search-input-element"
 	aiResponseWaitTimeout        = 3 * time.Second
 	aiResponsePollInterval       = 500 * time.Millisecond
 	aiResponseTextLimit          = 3_000
@@ -1317,16 +1320,14 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 	waitPage := page.Context(waitCtx)
 	var totals map[string]time.Duration
 	var probeDeadlines, misses, probeErrors int
-	fallbacks := 0
 	if timing != nil {
-		totals = make(map[string]time.Duration, 4)
+		totals = make(map[string]time.Duration, 3)
 		defer func() {
 			timing.fields["input_overrun_ms"] = max(int64(0), time.Since(deadline).Milliseconds())
 			timing.fields["input_probes"] = probes
 			timing.fields["input_probe_deadlines"] = probeDeadlines
 			timing.fields["input_probe_misses"] = misses
 			timing.fields["input_probe_errors"] = probeErrors
-			timing.fields["input_fallbacks"] = fallbacks
 			for key, elapsed := range totals {
 				timing.fields[key] = elapsed.Milliseconds()
 			}
@@ -1374,14 +1375,15 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 
 		probes++
 		start := timing.start()
-		probe, err := probeSearchInput(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput, probeBudget)
+		obj, probe, found, err := evaluateSearchInputElement(waitCtx, waitPage, counter, searchSelector, SelectorSearchInput, probeBudget)
 		record("input_js_ms", start)
-		if timing != nil {
+		if err == nil {
+			last = probe
+			if timing != nil && !found {
+				misses++
+			}
+		} else if timing != nil {
 			switch {
-			case err == nil:
-				if !probe.HasSearchInput || !probe.SearchInputVisible {
-					misses++
-				}
 			case isFatalWaitError(err):
 				probeErrors++
 			case waitCtx.Err() != nil || page.Err() != nil || !time.Now().Before(deadline):
@@ -1397,48 +1399,29 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 		if waitErr := checkContext(); waitErr != nil {
 			return nil, waitErr
 		}
-		if err != nil {
-			lastErr = err
-		} else {
-			last = probe
-			if probe.HasSearchInput && probe.SearchInputVisible {
-				selector := probe.SelectedSelector
-				if selector == "" {
-					selector = SelectorSelectedSearchInput
-				}
-				start = timing.start()
-				found, input, err := waitPage.Has(selector)
-				record("input_has_ms", start)
-				if err != nil && isFatalWaitError(err) {
-					return nil, err
-				}
+		if err == nil && found {
+			start = timing.start()
+			input, elementErr := waitPage.ElementFromObject(obj)
+			record("input_element_ms", start)
+			if elementErr != nil && isFatalWaitError(elementErr) {
+				return nil, elementErr
+			}
+			if waitErr := checkContext(); waitErr != nil {
+				return nil, waitErr
+			}
+			if elementErr != nil {
+				lastErr = elementErr
+			} else if input == nil {
+				lastErr = fmt.Errorf("搜索框节点转换无返回")
+			} else {
+				input = input.Context(ctx)
 				if waitErr := checkContext(); waitErr != nil {
 					return nil, waitErr
 				}
-				if (err != nil || !found) && selector != SelectorSelectedSearchInput {
-					// 稳定 ID 未命中时回退临时标记（SPA 重挂载窗口）。
-					fallbacks++
-					start = timing.start()
-					found, input, err = waitPage.Has(SelectorSelectedSearchInput)
-					record("input_fallback_ms", start)
-					if err != nil && isFatalWaitError(err) {
-						return nil, err
-					}
-					if waitErr := checkContext(); waitErr != nil {
-						return nil, waitErr
-					}
-				}
-				if err == nil && found {
-					input = input.Context(ctx)
-					if waitErr := checkContext(); waitErr != nil {
-						return nil, waitErr
-					}
-					return input, nil
-				}
-				if err != nil {
-					lastErr = err
-				}
+				return input, nil
 			}
+		} else if err != nil {
+			lastErr = err
 		}
 
 		start = timing.start()
@@ -1465,8 +1448,35 @@ func waitForSearchInputWithProbeBudget(ctx context.Context, page *hrod.Page, cou
 	return nil, timeoutError()
 }
 
-func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string, budget time.Duration) (searchInputProbe, error) {
-	obj, err := evalJSWithTimeout(ctx, counter, page, budget, `(searchSelector, primarySelector) => {`+xhsVisibleJS+`
+func evaluateSearchInputElement(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string, budget time.Duration) (*proto.RuntimeRemoteObject, searchInputProbe, bool, error) {
+	evalCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	result, err := page.Rod.Context(evalCtx).Evaluate(rod.Eval(searchInputProbeJS, searchSelector, primarySelector, searchInputElementMode).ByObject())
+	if counter != nil {
+		err = counter.add(ctx, err, func() error {
+			return confirmRendererAlive(ctx, page)
+		})
+	}
+	if err != nil {
+		return nil, searchInputProbe{}, false, err
+	}
+	if result == nil {
+		return nil, searchInputProbe{}, false, fmt.Errorf("搜索框探测无返回")
+	}
+	if result.Subtype == "node" {
+		return result, searchInputProbe{HasSearchInput: true, SearchInputVisible: true}, true, nil
+	}
+	if result.Type != "string" {
+		return nil, searchInputProbe{}, false, fmt.Errorf("搜索框探测返回未知类型: %s/%s", result.Type, result.Subtype)
+	}
+	var probe searchInputProbe
+	if err := json.Unmarshal([]byte(result.Value.Str()), &probe); err != nil {
+		return nil, searchInputProbe{}, false, err
+	}
+	return nil, probe, false, nil
+}
+
+const searchInputProbeJS = `(searchSelector, primarySelector, mode) => {` + xhsVisibleJS + `
 		document.querySelectorAll('[data-xhs-mcp-search-input="1"], [data-xhs-mcp-search-input="selected"]').forEach((el) => {
 			el.removeAttribute("data-xhs-mcp-search-input");
 		});
@@ -1496,7 +1506,7 @@ func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeout
 			(searchInput.id === "search-input" || searchInput.id === "search-input-in-feeds" || searchInput.id === "search-input-ai")
 			? "#" + searchInput.id
 			: "";
-		return JSON.stringify({
+		const probe = {
 			url: location.href,
 			title: document.title,
 			readyState: document.readyState,
@@ -1504,8 +1514,15 @@ func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeout
 			hasSearchInput: !!searchInput,
 			searchInputVisible: !!searchInput && visibleOnScreen(searchInput, 1),
 			selectedSelector: selectedSelector,
-		});
-		}`, searchSelector, primarySelector)
+		};
+		if (mode === "` + searchInputElementMode + `") {
+			return searchInput && probe.searchInputVisible ? searchInput : JSON.stringify(probe);
+		}
+		return JSON.stringify(probe);
+	}`
+
+func probeSearchInput(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, searchSelector, primarySelector string, budget time.Duration) (searchInputProbe, error) {
+	obj, err := evalJSWithTimeout(ctx, counter, page, budget, searchInputProbeJS, searchSelector, primarySelector, searchInputProbeMode)
 	if err != nil {
 		return searchInputProbe{}, err
 	}

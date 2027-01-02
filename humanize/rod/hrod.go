@@ -235,6 +235,14 @@ func (p *Page) Has(selector string) (bool, *Element, error) {
 	return true, p.wrapElement(el), nil
 }
 
+func (p *Page) ElementFromObject(obj *proto.RuntimeRemoteObject) (*Element, error) {
+	el, err := p.Rod.ElementFromObject(obj)
+	if err != nil {
+		return nil, err
+	}
+	return p.wrapElement(el), nil
+}
+
 // Element finds an element and returns a humanized wrapper.
 func (p *Page) Element(selector string) (*Element, error) {
 	el, err := p.Rod.Element(selector)
