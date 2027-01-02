@@ -14,29 +14,7 @@ import (
 	hrod "github.com/xpzouying/xiaohongshu-mcp/humanize/rod"
 )
 
-const xhsProbeFeedMatchJS = `
-			let detailRejectReason = "none";
-			let detailMediaMismatch = "unknown";
-			const rejectDetail = (reason) => {
-				if (detailRejectReason === "none") detailRejectReason = reason;
-				return false;
-			};
-			const detailMediaURLWithoutScheme = (value) => String(value).replace(/^https?:\/\//, "").split("?")[0].split("#")[0];
-			const detailURLMatchesFeedID = (rawURL) => {
-				if (!feedID) return false;
-				try {
-					const parsed = new URL(String(rawURL || ""), location.href);
-					if (parsed.protocol !== "https:" || parsed.hostname !== "www.xiaohongshu.com") return false;
-					const segments = parsed.pathname.split("/").filter(Boolean).map((part) => {
-						try { return decodeURIComponent(part); } catch (_) { return ""; }
-					});
-					if (segments.length === 2 && segments[0] === "explore" && segments[1] === feedID) return true;
-					if (segments.length === 3 && segments[0] === "discovery" && segments[1] === "item" && segments[2] === feedID) return true;
-				} catch (_) {
-					return false;
-				}
-				return false;
-			};
+const xhsProbeStateUnwrapJS = `
 			const isStateObject = (value) => value !== null && typeof value === "object";
 			const unwrapActiveValue = (value) => {
 				const seen = new Set();
@@ -69,6 +47,32 @@ const xhsProbeFeedMatchJS = `
 					break;
 				}
 				return current;
+			};`
+
+const xhsProbeFeedMatchJS = xhsProbeStateUnwrapJS + xhsProbeFeedMatchBodyJS
+
+const xhsProbeFeedMatchBodyJS = `
+			let detailRejectReason = "none";
+			let detailMediaMismatch = "unknown";
+			const rejectDetail = (reason) => {
+				if (detailRejectReason === "none") detailRejectReason = reason;
+				return false;
+			};
+			const detailMediaURLWithoutScheme = (value) => String(value).replace(/^https?:\/\//, "").split("?")[0].split("#")[0];
+			const detailURLMatchesFeedID = (rawURL) => {
+				if (!feedID) return false;
+				try {
+					const parsed = new URL(String(rawURL || ""), location.href);
+					if (parsed.protocol !== "https:" || parsed.hostname !== "www.xiaohongshu.com") return false;
+					const segments = parsed.pathname.split("/").filter(Boolean).map((part) => {
+						try { return decodeURIComponent(part); } catch (_) { return ""; }
+					});
+					if (segments.length === 2 && segments[0] === "explore" && segments[1] === feedID) return true;
+					if (segments.length === 3 && segments[0] === "discovery" && segments[1] === "item" && segments[2] === feedID) return true;
+				} catch (_) {
+					return false;
+				}
+				return false;
 			};
 			const stateNoteDetailMap = () => {
 				try {
@@ -373,9 +377,9 @@ const xhsSearchInputReadyJS = `
 			const candidates = Array.from(document.querySelectorAll(selector));
 			return candidates.some(el => {
 				if (!el || !el.isConnected) return false;
-				if (!visibleWithSize(el, 1)) return false;
+				const r = visibleRectWithSize(el, 1);
+				if (!r) return false;
 				if (el.disabled || el.readOnly) return false;
-				const r = el.getBoundingClientRect();
 				if (r.top >= window.innerHeight || r.bottom <= 0 ||
 					r.left >= window.innerWidth || r.right <= 0) return false;
 				const cx = r.left + r.width / 2;

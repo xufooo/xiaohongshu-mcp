@@ -43,6 +43,79 @@ func TestHomeSearchReadyRequiresInputSignal(t *testing.T) {
 	}
 }
 
+func TestXHSReadyScopedProbeUsesProductionJS(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "")
+	if _, err := page.Rod.Eval(`() => {
+		document.body.innerHTML = '<div id="app"><section class="note-item"></section><input id="search-input-in-feeds" type="text" style="position:fixed;left:10px;top:10px;width:200px;height:30px"></div>';
+		window.__INITIAL_STATE__ = {feed: {feeds: {__v_isRef: true, value: [{id: "feed-1"}]}}};
+	}`); err != nil {
+		t.Fatalf("准备首页 fixture: %v", err)
+	}
+
+	if _, err := page.Rod.Eval(`() => {
+		const input = document.querySelector("#search-input-in-feeds");
+		window.searchInputRectReads = 0;
+		const getRect = input.getBoundingClientRect.bind(input);
+		input.getBoundingClientRect = () => { window.searchInputRectReads++; return getRect(); };
+	}`); err != nil {
+		t.Fatalf("准备搜索框布局读取计数: %v", err)
+	}
+	probe, err := probeXHSReady(page, XHSReadyHomeSearch, "")
+	if err != nil {
+		t.Fatalf("执行首页生产 probe: %v", err)
+	}
+	reads, err := page.Rod.Eval(`() => String(window.searchInputRectReads)`)
+	if err != nil {
+		t.Fatalf("读取搜索框布局读取次数: %v", err)
+	}
+	if probe.HomeFeedCount != 1 || probe.FeedCardCount != 1 || !probe.SearchInputInFeedsReady || probe.RiskText != "" || !isXHSReady(probe, XHSReadyHomeSearch, "", false) || reads.Value.Str() != "1" {
+		t.Fatalf("首页生产 probe 未就绪或重复读取搜索框布局: probe=%+v rect_reads=%s", probe, reads.Value.Str())
+	}
+
+	if _, err := page.Rod.Eval(`() => {
+		window.readyRiskReads = 0;
+		Object.defineProperty(document.body, "innerText", {
+			configurable: true,
+			get() { window.readyRiskReads++; return "首页 请先登录"; }
+		});
+	}`); err != nil {
+		t.Fatalf("准备风险文本 fixture: %v", err)
+	}
+	probe, err = probeXHSReady(page, XHSReadyHomeSearch, "")
+	if err != nil {
+		t.Fatalf("执行风险生产 probe: %v", err)
+	}
+	reads, err := page.Rod.Eval(`() => String(window.readyRiskReads)`)
+	if err != nil {
+		t.Fatalf("读取风险文本访问次数: %v", err)
+	}
+	if !strings.Contains(probe.RiskText, "请先登录") || reads.Value.Str() != "1" {
+		t.Fatalf("风险文本应从一次 innerText 读取中检测: risk=%q reads=%s", probe.RiskText, reads.Value.Str())
+	}
+
+	if _, err := page.Rod.Eval(`() => document.querySelector("#search-input-in-feeds").remove()`); err != nil {
+		t.Fatalf("移除搜索框 fixture: %v", err)
+	}
+	probe, err = probeXHSReady(page, XHSReadyHomeSearch, "")
+	if err != nil {
+		t.Fatalf("执行缺框生产 probe: %v", err)
+	}
+	if probe.HomeFeedCount != 1 || probe.FeedCardCount != 1 || probe.SearchInputInFeedsReady || isXHSReady(probe, XHSReadyHomeSearch, "", false) {
+		t.Fatalf("缺少搜索框时不得就绪: %+v", probe)
+	}
+}
+
+func TestXHSReadyDetailScopedProbeKeepsIdentityDependencies(t *testing.T) {
+	page := newOfficialURLCommentPagingPage(t, "feed-1")
+	probe, err := probeXHSReady(page, XHSReadyDetail, "feed-1")
+	if err != nil {
+		t.Fatalf("执行详情生产 probe: %v", err)
+	}
+	if !probe.DetailURLMatched || !probe.DetailState || !probe.DetailFeedMatched || !isXHSReady(probe, XHSReadyDetail, "feed-1", false) {
+		t.Fatalf("详情身份依赖未保留: %+v", probe)
+	}
+}
+
 func TestXHSReadyProbeSelectorArgsWiring(t *testing.T) {
 	args := xhsReadyProbeSelectorArgs()
 	if len(args) != 9 {

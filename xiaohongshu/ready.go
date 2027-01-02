@@ -234,9 +234,16 @@ func xhsReadyProbeSelectorArgs() []interface{} {
 // probeXHSReady 按 kind 缩小范围的 scoped probe：只计算当前 kind 需要的信号，
 // 公共字段（URL/title/readyState/scrollY/app/risk）始终计算。
 func probeXHSReady(page *hrod.Page, kind XHSReadyKind, feedID string) (xhsReadyProbe, error) {
-	probeJS := `(kind, feedID, searchInputSelector, searchResultSelector, feedCardSelector, detailSelector, commentBoxSelector, likeButtonSelector, searchInputInFeedsSelector, notificationPageSelector, notificationTabSelector) => {` + xhsVisibleJS + xhsScrollYJS + xhsProbeFeedMatchJS + xhsProbeCollectionJS + xhsProbeRiskJS() + xhsSearchInputReadyJS + `
+	probeHelpers := xhsVisibleJS + xhsScrollYJS
+	if kind == XHSReadyDetail || kind == XHSReadyCommentBox {
+		probeHelpers += xhsProbeFeedMatchJS
+	} else {
+		probeHelpers += xhsProbeStateUnwrapJS
+	}
+	probeHelpers += xhsProbeCollectionJS + xhsProbeRiskJS() + xhsSearchInputReadyJS
+	probeJS := `(kind, feedID, searchInputSelector, searchResultSelector, feedCardSelector, detailSelector, commentBoxSelector, likeButtonSelector, searchInputInFeedsSelector, notificationPageSelector, notificationTabSelector) => {` + probeHelpers + `
 		const state = window.__INITIAL_STATE__ || {};
-		const detailURLMatched = detailURLMatchesFeedID(location.href);
+		const detailURLMatched = (kind === "detail" || kind === "comment_box") ? detailURLMatchesFeedID(location.href) : false;
 		const text = (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 1500);
 		const riskText = riskOf(text);
 		const out = {

@@ -21,12 +21,13 @@ const xhsVisibleJS = `
 				style.visibility !== "hidden" &&
 				Number(style.opacity || "1") > 0;
 		};
-		const visibleWithSize = (el, minSize) => {
-			if (!visibleInCSS(el)) return false;
+		const visibleRectWithSize = (el, minSize) => {
+			if (!visibleInCSS(el)) return null;
 			const size = minSize === undefined ? 0 : minSize;
 			const rect = el.getBoundingClientRect();
-			return rect.width > size && rect.height > size;
+			return rect.width > size && rect.height > size ? rect : null;
 		};
+		const visibleWithSize = (el, minSize) => visibleRectWithSize(el, minSize) !== null;
 		const visibleOnScreen = (el, minSize) => {
 			if (!visibleWithSize(el, minSize)) return false;
 			const rect = el.getBoundingClientRect();
