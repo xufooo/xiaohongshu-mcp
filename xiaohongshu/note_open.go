@@ -706,19 +706,48 @@ func recoveredFeedDetailMatched(probe currentFeedDetailProbe, feedID string) boo
 func pollOpenTargetIdentity(ctx context.Context, counter *evalTimeoutCounter, page *hrod.Page, feedID string, timeout, interval time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	finishLocalDeadline := func() error {
+		if lastErr == nil {
+			return context.DeadlineExceeded
+		}
+		if !isEvalTimeout(lastErr) && !errors.Is(lastErr, context.DeadlineExceeded) {
+			return lastErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if page == nil {
+			return lastErr
+		}
+		if err := page.Err(); err != nil {
+			return err
+		}
+		if err := assertOpenTargetIdentity(ctx, counter, page, feedID); err != nil {
+			return errors.Join(lastErr, fmt.Errorf("局部截止后同目标复核失败: %w", err))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := page.Err(); err != nil {
+			return err
+		}
+		return nil
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if !time.Now().Before(deadline) {
-			if lastErr != nil {
-				return lastErr
-			}
-			return context.DeadlineExceeded
+			return finishLocalDeadline()
 		}
 		if err := assertOpenTargetIdentity(ctx, counter, page, feedID); err == nil {
-			if !time.Now().Before(deadline) {
-				return context.DeadlineExceeded
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if page != nil {
+				if err := page.Err(); err != nil {
+					return err
+				}
 			}
 			return nil
 		} else if IsFatalRendererError(err) || errors.Is(err, context.Canceled) {
@@ -727,7 +756,7 @@ func pollOpenTargetIdentity(ctx context.Context, counter *evalTimeoutCounter, pa
 			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
-			return lastErr
+			return finishLocalDeadline()
 		}
 		timer := time.NewTimer(min(interval, time.Until(deadline)))
 		select {

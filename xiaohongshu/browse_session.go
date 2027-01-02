@@ -1235,13 +1235,12 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 	}
 	var operationErr error
 	defer func() { s.finishOperation(operationErr) }()
+	hasResultRef := resultRef != ""
+	hasShareURL := shareURL != ""
 	fail := func(err error) (*SessionOpenNoteResponse, error) {
 		operationErr = err
 		return nil, err
 	}
-
-	hasResultRef := resultRef != ""
-	hasShareURL := shareURL != ""
 	if !hasResultRef && !hasShareURL {
 		return fail(fmt.Errorf("result_ref与share_url必须且只能提供一个"))
 	}
@@ -1374,6 +1373,16 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 		return ExtractOpenedNoteSnapshotFromDOM(attemptCtx, page, counter, feed.ID)
 	})
 	if err != nil {
+		retried, recovered, recoveryErr := recoverOpenedNoteSnapshotAfterLocalTimeout(opCtx, page, counter, feed.ID, err, func(attemptCtx context.Context) (*OpenedNoteSnapshot, error) {
+			return ExtractOpenedNoteSnapshotFromDOM(attemptCtx, page, counter, feed.ID)
+		})
+		if recovered {
+			snapshot, err = retried, nil
+		} else if recoveryErr != nil {
+			err = errors.Join(err, fmt.Errorf("局部提取超时后同目标复核/重读失败: %w", recoveryErr))
+		}
+	}
+	if err != nil {
 		if isEvalTimeout(err) {
 			s.mu.Lock()
 			cancel := s.activeOp
@@ -1417,7 +1426,13 @@ func (s *BrowseSession) OpenNote(ctx context.Context, resultRef, shareURL, xsecT
 		verifier = &NoteOpenAction{page: page}
 	}
 	if err := verifier.verifyRecoveredTarget(opCtx, counter, feed.ID); err != nil {
-		return fail(fmt.Errorf("状态提交前目标详情复核失败: %w", err))
+		confirmed, confirmErr := confirmOpenTargetAfterLocalTimeout(opCtx, page, counter, feed.ID, err)
+		if !confirmed {
+			if confirmErr != nil {
+				err = errors.Join(err, fmt.Errorf("局部截止后同目标复核失败: %w", confirmErr))
+			}
+			return fail(fmt.Errorf("状态提交前目标详情复核失败: %w", err))
+		}
 	}
 
 	initialCommentIDs := make([]string, 0)
@@ -1547,6 +1562,64 @@ func pollOpenedNoteSnapshot(ctx context.Context, timeout, interval time.Duration
 		case <-timer.C:
 		}
 	}
+}
+
+func recoverOpenedNoteSnapshotAfterLocalTimeout(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string, originalErr error, extract func(context.Context) (*OpenedNoteSnapshot, error)) (*OpenedNoteSnapshot, bool, error) {
+	confirmed, err := confirmOpenTargetAfterLocalTimeout(ctx, page, counter, feedID, originalErr)
+	if err != nil || !confirmed {
+		return nil, false, err
+	}
+	if extract == nil {
+		return nil, false, fmt.Errorf("首屏快照提取函数不存在")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := page.Err(); err != nil {
+		return nil, false, err
+	}
+	snapshot, err := extract(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := page.Err(); err != nil {
+		return nil, false, err
+	}
+	if snapshot == nil {
+		return nil, false, fmt.Errorf("首屏快照重读为空")
+	}
+	return snapshot, true, nil
+}
+
+func confirmOpenTargetAfterLocalTimeout(ctx context.Context, page *hrod.Page, counter *evalTimeoutCounter, feedID string, originalErr error) (bool, error) {
+	if originalErr == nil || IsFatalRendererError(originalErr) || errors.Is(originalErr, ErrDetailIdentityConflict) || !isEvalTimeout(originalErr) {
+		return false, nil
+	}
+	if ctx == nil {
+		return false, fmt.Errorf("操作上下文不存在")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if page == nil {
+		return false, fmt.Errorf("目标详情复核页面不存在")
+	}
+	if err := page.Err(); err != nil {
+		return false, err
+	}
+	if err := assertOpenTargetIdentity(ctx, counter, page, feedID); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := page.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func mergeOpenedNoteUserFromSearchResult(content *OpenedNoteContent, feed Feed) {

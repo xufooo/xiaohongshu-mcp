@@ -2669,6 +2669,49 @@ func TestWaitForNoteURLStableCallbackBoundedByWallClock(t *testing.T) {
 	}
 }
 
+func TestClickAndWaitDoesNotRecoverAfterLocalClickDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := context.Background()
+		trace := &detailWaitTrace{parent: parent, page: context.Background()}
+		withTrace := context.WithValue(parent, detailWaitTraceKey{}, trace)
+		scan, cancel := context.WithTimeout(withTrace, time.Second)
+		defer cancel()
+		clicks, waits, recoveries := 0, 0, 0
+		clickFailure := context.DeadlineExceeded
+		recoveredFrom, err := clickAndWaitWithRecovery(scan,
+			func() error {
+				clicks++
+				time.Sleep(2 * time.Second)
+				return clickFailure
+			},
+			func() error { waits++; return nil },
+			func(error) bool { recoveries++; return true },
+		)
+		if recoveredFrom != nil || !errors.Is(err, context.DeadlineExceeded) || clicks != 1 || waits != 0 || recoveries != 0 {
+			t.Fatalf("ambiguous click deadline must fail closed without confirmation: recovered=%v err=%v calls=%d/%d/%d", recoveredFrom, err, clicks, waits, recoveries)
+		}
+	})
+}
+
+func TestClickAndWaitDoesNotConfirmAfterParentCancellation(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	trace := &detailWaitTrace{parent: parent, page: context.Background()}
+	scan := context.WithValue(parent, detailWaitTraceKey{}, trace)
+	clicks, waits := 0, 0
+	_, err := clickAndWaitWithRecovery(scan,
+		func() error {
+			clicks++
+			cancel()
+			return nil
+		},
+		func() error { waits++; return nil },
+		func(error) bool { t.Fatal("parent cancellation must not enter recovery"); return true },
+	)
+	if !errors.Is(err, context.Canceled) || clicks != 1 || waits != 0 {
+		t.Fatalf("parent cancellation must stop confirmation: err=%v calls=%d/%d", err, clicks, waits)
+	}
+}
+
 func TestWaitForNoteURLStableFatalErrorImmediateFail(t *testing.T) {
 	calls := 0
 	_, err := waitForNoteURLStable(context.Background(), 30*time.Second, func(_ context.Context) (string, error) {
@@ -4173,6 +4216,88 @@ func TestPollOpenTargetIdentityDeadline(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestPollOpenTargetIdentityKeepsLateStrictSuccess(t *testing.T) {
+	match := runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-1", true, 1, 1)
+	client := &currentPageURLCDPClient{
+		runtimeResponses: [][]byte{match},
+		runtimeDelays:    []time.Duration{1500 * time.Millisecond},
+	}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		err := pollOpenTargetIdentity(context.Background(), &evalTimeoutCounter{}, session.page, "feed-1", time.Second, 100*time.Millisecond)
+		if err != nil || client.runtimeCall != 1 {
+			t.Fatalf("strict success returned after only the local wait deadline must not be discarded: probes=%d err=%v", client.runtimeCall, err)
+		}
+	})
+}
+
+func TestPollOpenTargetIdentityContinuesStrictReadAfterLocalProbeDeadline(t *testing.T) {
+	match := runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-1", true, 1, 1)
+	client := &currentPageURLCDPClient{
+		runtimeResponses: [][]byte{nil, match, match},
+		runtimeDelays:    []time.Duration{6 * time.Second},
+	}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		err := pollOpenTargetIdentity(context.Background(), &evalTimeoutCounter{}, session.page, "feed-1", time.Second, 100*time.Millisecond)
+		if err != nil || client.runtimeCall != 2 {
+			t.Fatalf("本地截止后应以一次严格同目标复核恢复，不重放副作用: probes=%d err=%v", client.runtimeCall, err)
+		}
+	})
+}
+
+func TestRecoverOpenedNoteSnapshotAfterLocalTimeoutRequiresStrictMatch(t *testing.T) {
+	match := runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-1", true, 1, 1)
+	client := &currentPageURLCDPClient{runtimeResponses: [][]byte{match, match}}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		want := &OpenedNoteSnapshot{Note: OpenedNoteContent{NoteID: "feed-1"}}
+		extractCalls := 0
+		got, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(context.Background(), session.page, &evalTimeoutCounter{}, "feed-1", fmt.Errorf("local eval deadline exceeded"), func(context.Context) (*OpenedNoteSnapshot, error) {
+			extractCalls++
+			return want, nil
+		})
+		if err != nil || !recovered || got != want || extractCalls != 1 || client.runtimeCall != 1 {
+			t.Fatalf("snapshot retry must follow one strict same-target probe: got=%+v recovered=%t err=%v extracts=%d probes=%d", got, recovered, err, extractCalls, client.runtimeCall)
+		}
+	})
+}
+
+func TestRecoverOpenedNoteSnapshotAfterLocalTimeoutRejectsMismatchAndCancellation(t *testing.T) {
+	mismatch := runtimeFeedDetailResponse(t, "https://www.xiaohongshu.com/explore/feed-2", false, 1, 0)
+	client := &currentPageURLCDPClient{runtimeResponses: [][]byte{mismatch, mismatch, mismatch, mismatch, mismatch, mismatch}}
+	session := newCurrentPageURLSession(t, client)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		extractCalls := 0
+		if _, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(ctx, session.page, &evalTimeoutCounter{}, "feed-1", context.DeadlineExceeded, func(context.Context) (*OpenedNoteSnapshot, error) {
+			extractCalls++
+			return &OpenedNoteSnapshot{}, nil
+		}); err == nil || recovered || extractCalls != 0 || client.runtimeCall == 0 {
+			t.Fatalf("mismatched target must not be upgraded to a snapshot: recovered=%t err=%v extracts=%d probes=%d", recovered, err, extractCalls, client.runtimeCall)
+		}
+	})
+
+	calls := client.runtimeCall
+	extractCalls := 0
+	if _, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(context.Background(), session.page, &evalTimeoutCounter{}, "feed-1", errors.New("non-timeout failure"), func(context.Context) (*OpenedNoteSnapshot, error) {
+		extractCalls++
+		return &OpenedNoteSnapshot{}, nil
+	}); err != nil || recovered || extractCalls != 0 || client.runtimeCall != calls {
+		t.Fatalf("non-timeout failure must not trigger recovery: recovered=%t err=%v extracts=%d probes=%d", recovered, err, extractCalls, client.runtimeCall-calls)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, recovered, err := recoverOpenedNoteSnapshotAfterLocalTimeout(canceled, session.page, &evalTimeoutCounter{}, "feed-1", context.DeadlineExceeded, func(context.Context) (*OpenedNoteSnapshot, error) {
+		t.Fatalf("cancelled operation must not extract")
+		return nil, nil
+	}); !errors.Is(err, context.Canceled) || recovered || client.runtimeCall != calls {
+		t.Fatalf("cancelled operation must not probe: recovered=%t err=%v probes=%d", recovered, err, client.runtimeCall-calls)
 	}
 }
 
